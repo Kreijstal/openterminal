@@ -49,9 +49,11 @@
 #define OPENXAML_PROPERTY_H
 
 #include <map>
+#include <memory>
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -79,8 +81,11 @@ public:
 // contain one; it exists because a property registered through the ABI may be
 // declared that way, and storing a plausible zero for it instead would be a
 // wrong value rather than an absent one. Every typed read refuses it by name.
+// Keep values from a projection alive without depending on the projection's
+// headers or reference-counting convention in the layout engine.
+using ObjectValue = std::shared_ptr<void>;
 using PropertyValue =
-    std::variant<double, int, bool, Thickness, CornerRadius, std::string, std::monostate>;
+    std::variant<double, int, bool, Thickness, CornerRadius, std::string, std::monostate, ObjectValue>;
 
 // Whether two values are the same as far as anything reading the store is
 // concerned. NaN needs the special case rather than `==`: it is how XAML
@@ -155,8 +160,8 @@ struct PropertyMetadata {
 // name alone never identifies one.
 class DependencyProperty {
 public:
-    const std::string& owner() const { return owner_; }
-    const std::string& name() const { return name_; }
+    std::string_view owner() const { return owner_; }
+    std::string_view name() const { return name_; }
     const PropertyValue& default_value() const { return metadata_.default_value; }
     bool inherits() const { return metadata_.inherits; }
     bool affects_measure() const { return metadata_.affects_measure; }
@@ -182,15 +187,39 @@ public:
 
     DependencyProperty(std::string owner, std::string name, PropertyMetadata metadata,
                        size_t index, bool attached = false)
-        : owner_(std::move(owner)),
-          name_(std::move(name)),
+        : owner_storage_(std::move(owner)),
+          name_storage_(std::move(name)),
+          owner_(owner_storage_),
+          name_(name_storage_),
+          metadata_(std::move(metadata)),
+          index_(index),
+          attached_(attached) {}
+
+    DependencyProperty(std::string_view owner, std::string_view name,
+                       PropertyMetadata metadata, size_t index, bool attached = false)
+        : owner_(owner),
+          name_(name),
+          metadata_(std::move(metadata)),
+          index_(index),
+          attached_(attached) {}
+
+    DependencyProperty(std::string_view owner, std::string name,
+                       PropertyMetadata metadata, size_t index, bool attached = false)
+        : name_storage_(std::move(name)),
+          owner_(owner),
+          name_(name_storage_),
           metadata_(std::move(metadata)),
           index_(index),
           attached_(attached) {}
 
 private:
-    std::string owner_;
-    std::string name_;
+    // Built-in registrations name string literals. Retaining views of those
+    // literals avoids allocating two strings for every property while the DLL
+    // is attaching. ABI registrations use the owning constructor above.
+    std::string owner_storage_;
+    std::string name_storage_;
+    std::string_view owner_;
+    std::string_view name_;
     PropertyMetadata metadata_;
     size_t index_ = 0;
     bool attached_ = false;
@@ -205,6 +234,18 @@ private:
 // dangling reference looks like, whether or not it is one.
 const DependencyProperty* RegisterProperty(std::string owner, std::string name,
                                            PropertyMetadata metadata);
+const DependencyProperty* RegisterLiteralProperty(std::string_view owner,
+                                                  std::string_view name,
+                                                  PropertyMetadata metadata);
+
+template <size_t OwnerLength, size_t NameLength>
+const DependencyProperty* RegisterProperty(const char (&owner)[OwnerLength],
+                                           const char (&name)[NameLength],
+                                           PropertyMetadata metadata) {
+    return RegisterLiteralProperty(std::string_view(owner, OwnerLength - 1),
+                                   std::string_view(name, NameLength - 1),
+                                   std::move(metadata));
+}
 
 // DependencyProperty.RegisterAttached. `name` is the bare one -- "Row", not
 // "Grid.Row" -- because that is what the caller passes and what the runtime
@@ -213,6 +254,18 @@ const DependencyProperty* RegisterProperty(std::string owner, std::string name,
 // way markup writes it.
 const DependencyProperty* RegisterAttachedProperty(std::string owner, std::string name,
                                                    PropertyMetadata metadata);
+const DependencyProperty* RegisterLiteralAttachedProperty(std::string_view owner,
+                                                          std::string_view name,
+                                                          PropertyMetadata metadata);
+
+template <size_t OwnerLength, size_t NameLength>
+const DependencyProperty* RegisterAttachedProperty(const char (&owner)[OwnerLength],
+                                                   const char (&name)[NameLength],
+                                                   PropertyMetadata metadata) {
+    return RegisterLiteralAttachedProperty(std::string_view(owner, OwnerLength - 1),
+                                           std::string_view(name, NameLength - 1),
+                                           std::move(metadata));
+}
 
 // The property with this owner and this qualified-or-bare name, or nullptr.
 // The registry's own lookup, without an owner chain: what the ABI's

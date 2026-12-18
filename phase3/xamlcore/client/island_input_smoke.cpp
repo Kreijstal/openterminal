@@ -326,6 +326,29 @@ int main() {
             WM_UNICHAR, 0x110000, 0);
         CHECK(invalid_unicode.recognized && !invalid_unicode.handled);
 
+        // A handled accelerator can move focus before its translated
+        // character arrives. Consume that one character, preserving AltGr,
+        // unrelated scans and subsequent ordinary input.
+        BYTE original[256]{}, keyboard[256]{};
+        CHECK(GetKeyboardState(original));
+        keyboard[VK_CONTROL] = 0x80;
+        CHECK(SetKeyboardState(keyboard));
+        const auto key_d = KeyBits(1, 0x20, false, false, false, false);
+        CHECK(manager.ForwardKeyMessage(WM_KEYDOWN, 'D', key_d).handled);
+        CHECK(manager.ForwardCharacterMessage(WM_CHAR, 'D', key_d).handled);
+        CHECK(first->characters.size() == 1);
+        manager.ForwardCharacterMessage(WM_CHAR, 'd', key_d);
+        CHECK(first->characters.size() == 2);
+        manager.ForwardKeyMessage(WM_KEYDOWN, 'D', key_d);
+        manager.ForwardCharacterMessage(WM_CHAR, 'a', down);
+        CHECK(first->characters.size() == 3);
+        keyboard[VK_RMENU] = keyboard[VK_MENU] = 0x80;
+        CHECK(SetKeyboardState(keyboard));
+        manager.ForwardKeyMessage(WM_KEYDOWN, 'D', key_d);
+        manager.ForwardCharacterMessage(WM_CHAR, 0xe9, key_d);
+        CHECK(first->characters.size() == 4);
+        CHECK(SetKeyboardState(original));
+
         auto second = std::make_shared<TrackingSink>();
         manager.Attach(second);
         CHECK(first->focus_changes == std::vector<bool>{false});

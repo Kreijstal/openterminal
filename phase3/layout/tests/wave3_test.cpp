@@ -117,6 +117,26 @@ void VisualStatesAndStoryboards() {
     CHECK(part.opacity() == 0.25);
     CHECK(!brush_like_state);
     CHECK(!manager.GoToState("Absent"));
+
+    VisualStateGroup adaptive("Breakpoints");
+    VisualState narrow;
+    narrow.name = "Narrow";
+    narrow.min_window_sizes.emplace_back(300, 0);
+    narrow.setters.emplace_back("Part", &Element::HeightProperty(), 40.);
+    adaptive.Add(std::move(narrow));
+    VisualState large;
+    large.name = "Wide";
+    large.min_window_sizes.emplace_back(600, 400);
+    large.setters.emplace_back("Part", &Element::HeightProperty(), 80.);
+    adaptive.Add(std::move(large));
+    manager.AddGroup(std::move(adaptive));
+    manager.UpdateWindowSize(600, 400);
+    CHECK(part.height() == 80.);
+    manager.UpdateWindowSize(600, 399);
+    CHECK(part.height() == 40.);
+    manager.UpdateWindowSize(299, 400);
+    CHECK(!manager.CurrentState("Breakpoints"));
+    CHECK(manager.CurrentState("CommonStates")->name == "Normal");
 }
 
 void TemplatesAndDefaultStyles() {
@@ -256,9 +276,29 @@ void ElementStateEntryAppliesPropertiesAndInvalidatesByMetadata() {
     CHECK(!no_states.GoToState("Emphasized", false));
 }
 
+void ThemeScopesUpdateFallbackPaint() {
+    auto root = LoadMarkup("<Grid><Border><TextBlock Text=\"Title\"/></Border></Grid>");
+    auto* panel = root->Children().front();
+    auto* title = panel->Children().front();
+    const Color light{255, 18, 18, 18}, dark{255, 240, 240, 240};
+    const auto brush = BrushValue::Themed(dark, light);
+    const auto literal = BrushValue::SolidColor(dark);
+    CHECK(title->resolved_color(brush) == dark);
+    root->set_light_theme(true);
+    CHECK(title->resolved_color(brush) == light);
+    CHECK(title->resolved_color(literal) == dark);
+    panel->set_light_theme(false);
+    CHECK(title->resolved_color(brush) == dark);
+    panel->reset_light_theme();
+    CHECK(title->resolved_color(brush) == light);
+    root->reset_light_theme();
+    CHECK(title->resolved_color(brush) == dark);
+}
+
 }  // namespace
 
 int main() {
+    ThemeScopesUpdateFallbackPaint();
     BindingModesAndNotifications();
     VisualStatesAndStoryboards();
     TemplatesAndDefaultStyles();

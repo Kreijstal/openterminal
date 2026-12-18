@@ -1,0 +1,15 @@
+{
+  "UI-11": ["Rename first tab to Alpha, duplicate and close duplicate", {"remaining_title":"Alpha", "remaining_tabs":1}],
+  "UI-12": ["Drag Alpha after Beta and select Alpha", {"tab_order":["Beta","Alpha"], "active_shell":"Alpha"}],
+  "UI-15": ["Request a multiline paste into a fresh prompt with warnings on and cancel", {"warning_visible":true, "characters_sent":0}],
+  "UI-17": ["Select a line containing café and copy to plain text", {"clipboard":"café"}],
+  "UI-19": ["Toggle fullscreen twice", {"titlebar_hidden_in_fullscreen":true, "original_bounds_restored":true}],
+  "UI-22": ["Create a temporary profile named Trial, save and reopen Settings", {"profile_name":"Trial", "profile_count_delta":1}],
+  "UI-23": ["Assign an existing shortcut to another action in the action editor", {"conflict_shown":true, "cancel_preserves_binding":true}],
+  "UI-24": ["Inspect two tabs with UI Automation after selecting the second", {"tab_counts":[2,2,2], "selected_indices":[[1],[0],[1]], "terminal_focus":true, "focus_restored":true, "visible_shells":[1,0,1]}],
+  "UI-25": ["Open a new window with Ctrl+Shift+N, then exit its only shell", {"window_count_sequence":[1,2,1], "original_shell_alive":true}],
+  "UI-26": ["With scratchpad enabled, open it and type Alpha", {"scratchpad_text":"Alpha", "shell_received_text":false}],
+  "UI-27": ["Toggle dark to light with a bound settings preview visible", {"preview_updated":true, "unresolved_theme_keys":[] }],
+  "UI-28": ["Move window from 100% to 150% display and click the second tab", {"content_clipped":false, "tab_strip_scaled":true, "receiving_shell_index":1}],
+  "UI-30": ["Compare the same click probe before and after deliberately disabling tab selection in a test build", {"control":"green", "mutant":"red"}]
+}

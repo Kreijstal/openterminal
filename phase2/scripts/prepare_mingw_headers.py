@@ -181,7 +181,20 @@ def prepare_icon_path_converter(source: Path, destination: Path) -> None:
         }"""
     if content.count(old_source) != 1:
         raise RuntimeError("expected SoftwareBitmapSource construction")
-    write_if_changed(destination, content.replace(old_source, new_source))
+    content = content.replace(old_source, new_source)
+    # The MUX tab strip uses OpenXAML. Keep the system XAML path intact for
+    # WUX consumers such as the command palette.
+    mux_source = """        const auto bitmapSource = _getImageIconSourceForBinary(iconPathWithoutIndex, indexOpt.value());
+
+        MUX::Controls::ImageIconSource imageIconSource{};"""
+    if content.count(mux_source) != 1 or content.count("#include <wincodec.h>") != 1:
+        raise RuntimeError("expected MUX binary icon construction")
+    content = content.replace("#include <wincodec.h>",
+                              "#include <wincodec.h>\n#include <openterminal/bitmap_icon.h>")
+    content = content.replace(mux_source, """        const auto bitmapSource = ::openterminal::BinaryIcon(iconPathWithoutIndex, indexOpt.value(), 16);
+
+        MUX::Controls::ImageIconSource imageIconSource{};""")
+    write_if_changed(destination, content)
 
 
 def prepare_cppwinrt_utils(source: Path, destination: Path) -> None:

@@ -32,6 +32,8 @@
 #include "external_surface_reader.h"
 #include "properties.h"
 #include "strings.h"
+#include "native_popups.h"
+#include "tab_drag.h"
 #include "grid.h"
 #include "openxaml_abi_stubs.h"
 #include "stack_panel.h"
@@ -84,6 +86,7 @@ namespace wuxn = ABI::Windows::UI::Xaml::Navigation;
 // Implemented by the XBF/application adapter in factory.cpp. Custom pages
 // are process-local XAML types, so RoActivateInstance alone cannot find them.
 HRESULT ActivateXamlPage(HSTRING runtime_class, IInspectable** result);
+std::wstring LocalizedXamlString(const char* key);
 
 // Implemented beside ResourceDictionaryObject in factory.cpp. Keeping this
 // construction inside OpenXaml avoids sending our own XAML types back through
@@ -459,33 +462,6 @@ protected:
     }
 };
 
-// Small template-less controls need text and an opaque backing in one visual
-// for DirectWrite ClearType. A normal TextBlock reports its glyph ink from
-// ArrangeOverride even when its slot is larger; this synthetic leaf instead
-// retains the fixed backing box it was assigned.
-class OpaqueSyntheticTextBlock final : public openxaml::TextBlock {
-public:
-    void set_box_size(openxaml::Size value) {
-        box_size_ = value;
-        set_min_width(value.width);
-        set_min_height(value.height);
-    }
-
-protected:
-    openxaml::Size MeasureOverride(openxaml::Size available) override {
-        const openxaml::Size measured = openxaml::TextBlock::MeasureOverride(available);
-        return {std::max(measured.width, box_size_.width),
-                std::max(measured.height, box_size_.height)};
-    }
-    openxaml::Size ArrangeOverride(openxaml::Size final_size) override {
-        return {std::max(final_size.width, box_size_.width),
-                std::max(final_size.height, box_size_.height)};
-    }
-
-private:
-    openxaml::Size box_size_{};
-};
-
 using AbiBorder = ChildSourced<openxaml::Border>;
 using AbiViewbox = ChildSourced<openxaml::Viewbox>;
 using AbiGrid = ChildSourced<openxaml::Grid>;
@@ -496,7 +472,48 @@ using AbiCanvas = ChildSourced<openxaml::Canvas>;
 // input window over the XAML tree. Each retained render origin is relative to
 // its visual parent, so transforming between two elements is the difference
 // between their accumulated origins in their common visual root.
-class GeneralTransformObject final : public ComObject,
+class RectangleGeometryObject final : public ComObject,
+                                      public wuxm::IRectangleGeometry {
+public:
+    using PrimaryInterface = wuxm::IRectangleGeometry;
+    const wchar_t* RuntimeClassName() const override {
+        return L"Windows.UI.Xaml.Media.RectangleGeometry";
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(IID_IUnknown, PrimaryInterface)
+        OPENXAML_QI_ARM(::openxaml::iid::IInspectable, PrimaryInterface)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Media_IRectangleGeometry,
+                        PrimaryInterface)
+        *object = nullptr;
+        return TraceQueryInterfaceMiss(RuntimeClassName(), iid);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE get_Rect(wf::Rect* value) override {
+        if (!value) return E_POINTER;
+        *value = rect_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_Rect(wf::Rect value) override {
+        rect_ = value;
+        for (auto* element : targets_) Apply(element);
+        return S_OK;
+    }
+    void Attach(openxaml::Element* element) {
+        targets_.insert(element);
+        Apply(element);
+    }
+    void Detach(openxaml::Element* element) { targets_.erase(element); }
+private:
+    void Apply(openxaml::Element* element) {
+        element->set_visual_clip(openxaml::VisualClip::Rectangle(
+            {rect_.X, rect_.Y, rect_.Width, rect_.Height}));
+    }
+    wf::Rect rect_{};
+    std::set<openxaml::Element*> targets_;
+};
+
+class GeneralTransformObject : public ComObject,
                                      public wuxm::IGeneralTransform {
 public:
     GeneralTransformObject(double offset_x = 0.0, double offset_y = 0.0)
@@ -544,7 +561,7 @@ public:
         return S_OK;
     }
 
-private:
+protected:
     double offset_x_ = 0.0;
     double offset_y_ = 0.0;
 };
@@ -581,6 +598,76 @@ struct IOpenXamlTransformSource : IUnknown {
     virtual HRESULT Subscribe(TransformMutationObserver* observer, LONGLONG* token,
                               openxaml::VisualTransform* current) = 0;
     virtual void Unsubscribe(LONGLONG token) = 0;
+};
+
+class TranslateTransformObject final : public GeneralTransformObject,
+                                       public wuxm::ITranslateTransform,
+                                       public wuxm::ITransform,
+                                       public IOpenXamlTransformSource {
+public:
+    using PrimaryInterface = wuxm::ITranslateTransform;
+    const wchar_t* RuntimeClassName() const override {
+        return L"Windows.UI.Xaml.Media.TranslateTransform";
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Media_ITranslateTransform,
+                        wuxm::ITranslateTransform)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Media_ITransform,
+                        wuxm::ITransform)
+        OPENXAML_QI_ARM(IID_IOpenXamlTransformSource, IOpenXamlTransformSource)
+        return GeneralTransformObject::QueryInterface(iid, object);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE get_X(DOUBLE* value) override {
+        if (!value) return E_POINTER;
+        *value = offset_x_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_Y(DOUBLE* value) override {
+        if (!value) return E_POINTER;
+        *value = offset_y_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_X(DOUBLE value) override {
+        if (!std::isfinite(value)) return E_INVALIDARG;
+        offset_x_ = value;
+        NotifyObservers();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_Y(DOUBLE value) override {
+        if (!std::isfinite(value)) return E_INVALIDARG;
+        offset_y_ = value;
+        NotifyObservers();
+        return S_OK;
+    }
+    HRESULT Subscribe(TransformMutationObserver* observer, LONGLONG* token,
+                      openxaml::VisualTransform* current) override {
+        if (!observer || !token || !current) return E_INVALIDARG;
+        const LONGLONG next = ++next_observer_token_;
+        observers_[next] = observer;
+        *token = next;
+        *current = Snapshot();
+        return S_OK;
+    }
+    void Unsubscribe(LONGLONG token) override { observers_.erase(token); }
+
+private:
+    openxaml::VisualTransform Snapshot() const {
+        return openxaml::VisualTransform::Translate(offset_x_, offset_y_);
+    }
+    void NotifyObservers() {
+        const openxaml::VisualTransform value = Snapshot();
+        std::vector<LONGLONG> tokens;
+        tokens.reserve(observers_.size());
+        for (const auto& [token, _] : observers_) tokens.push_back(token);
+        for (LONGLONG token : tokens) {
+            const auto found = observers_.find(token);
+            if (found != observers_.end()) found->second->TransformValueChanged(value);
+        }
+    }
+    LONGLONG next_observer_token_ = 0;
+    std::map<LONGLONG, TransformMutationObserver*> observers_;
 };
 
 class ScaleTransformObject final : public ComObject,
@@ -1171,7 +1258,19 @@ public:
         (void)GetCoreDispatcherForCurrentThread(&owner_dispatcher_);
     }
 
+    void SetCompositionOwner(IInspectable* outer) {
+        // A strong reference would keep the outer alive through its inner.
+        IWeakReferenceSource* source = nullptr;
+        if (outer && SUCCEEDED(outer->QueryInterface(IID_OpenXamlWeakReferenceSource,
+                                                   reinterpret_cast<void**>(&source)))) {
+            source->GetWeakReference(&composition_owner_);
+            source->Release();
+        }
+    }
+
     ~XamlElement() override {
+        if (composition_owner_) composition_owner_->Release();
+        ResetClip();
         ResetRenderTransform();
         UnregisterXamlFocusTarget(*this);
         if (name_scope_ && name_) {
@@ -1220,6 +1319,37 @@ public:
         return const_cast<XamlElement*>(this)->Layout();
     }
 
+    void ResetClip() {
+        if (clip_) {
+            if (auto* native = dynamic_cast<RectangleGeometryObject*>(clip_))
+                native->Detach(clip_target_);
+            clip_->Release();
+            clip_ = nullptr;
+            clip_target_ = nullptr;
+        }
+    }
+    HRESULT STDMETHODCALLTYPE get_Clip(wuxm::IRectangleGeometry** value) override {
+        if (!value) return E_POINTER;
+        *value = clip_;
+        if (clip_) clip_->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_Clip(wuxm::IRectangleGeometry* value) override {
+        if (value) value->AddRef();
+        ResetClip();
+        clip_ = value;
+        clip_target_ = Layout();
+        if (auto* native = dynamic_cast<RectangleGeometryObject*>(clip_)) {
+            native->Attach(clip_target_);
+        } else if (value) {
+            wf::Rect rect{};
+            const HRESULT hr = value->get_Rect(&rect);
+            if (FAILED(hr)) return hr;
+            Layout()->set_visual_clip(openxaml::VisualClip::Rectangle(
+                {rect.X, rect.Y, rect.Width, rect.Height}));
+        } else Layout()->set_visual_clip({});
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE get_RenderTransform(wuxm::ITransform** value) override {
         if (!value) return E_POINTER;
         *value = render_transform_;
@@ -1560,12 +1690,20 @@ public:
         }
         Layout()->NotifyVisualStructureChanged();
     }
+    static void UpdateWindowStates(openxaml::Element* root, double width, double height, double scale) {
+        if (!root) return;
+        root->dpi_scale_x = root->dpi_scale_y = scale;
+        if (auto* states = root->visual_state_manager())
+            states->UpdateWindowSize(width, height);
+        for (auto* child : root->Children()) UpdateWindowStates(child, width, height, scale);
+    }
     HRESULT PerformLayout(double width, double height) override {
         if (width < 0.0 || height < 0.0) return E_INVALIDARG;
         TraceRuntime("OpenXaml: island layout begin\n");
         EnsureLayoutPassCallback();
         HRESULT result = S_OK;
         try {
+            UpdateWindowStates(Layout(), width, height, Layout()->dpi_scale_x);
             Layout()->Measure({width, height});
             TraceRuntime("OpenXaml: island measure complete\n");
         } catch (const std::exception& error) {
@@ -2011,6 +2149,10 @@ public:
     HRESULT STDMETHODCALLTYPE put_RequestedTheme(wux::ElementTheme value) override {
         if (value < wux::ElementTheme_Default || value > wux::ElementTheme_Dark)
             return E_INVALIDARG;
+        if (value == wux::ElementTheme_Default)
+            Layout()->reset_light_theme();
+        else
+            Layout()->set_light_theme(value == wux::ElementTheme_Light);
         requested_theme_ = value;
         return S_OK;
     }
@@ -2314,6 +2456,7 @@ public:
         openxaml::PropertyValue unboxed;
         const HRESULT hr = UnboxPropertyValue(value, property->default_value(), &unboxed);
         if (FAILED(hr)) return hr;
+        ProjectedWrite write(Layout(), static_cast<wux::IDependencyObject*>(this), composition_owner_);
         Layout()->SetValue(*property, std::move(unboxed));
         return S_OK;
     }
@@ -2321,6 +2464,7 @@ public:
     HRESULT STDMETHODCALLTYPE ClearValue(wux::IDependencyProperty* dp) override {
         const openxaml::DependencyProperty* property = NativeProperty(dp);
         if (!property) return dp ? NoNativeIdentity("ClearValue") : E_INVALIDARG;
+        ProjectedWrite write(Layout(), static_cast<wux::IDependencyObject*>(this), composition_owner_);
         Layout()->ClearValue(*property);
         return S_OK;
     }
@@ -2378,7 +2522,8 @@ public:
                 [callback, projected, self](openxaml::DependencyObject&,
                                             const openxaml::DependencyProperty&,
                                             const openxaml::PropertyValue&) {
-                    callback->Invoke(self, projected);
+                    if (FAILED(callback->Invoke(self, projected)))
+                        TraceRuntime("OpenXaml: property callback failed\n");
                 });
         callbacks_.emplace(static_cast<INT64>(token), callback);
         *result = static_cast<INT64>(token);
@@ -2670,7 +2815,15 @@ private:
             }
             auto* framework_sender = static_cast<wux::IFrameworkElement*>(this);
             for (auto* handler : handlers) {
-                handler->Invoke(framework_sender, nullptr);
+                const HRESULT hr = handler->Invoke(framework_sender, nullptr);
+                if (FAILED(hr)) {
+                    char message[240]{};
+                    std::snprintf(message, sizeof(message),
+                                  "OpenXaml: Loading handler failed type=%ls node=%llu hr=0x%08lx\n",
+                                  RuntimeClassName(), static_cast<unsigned long long>(Layout()->render_node_id()),
+                                  static_cast<unsigned long>(hr));
+                    TraceRuntime(message);
+                }
                 handler->Release();
             }
         }
@@ -2683,12 +2836,14 @@ private:
                 handlers.push_back(handler);
             }
             for (auto* handler : handlers) {
-                handler->Invoke(sender, nullptr);
+                if (FAILED(handler->Invoke(sender, nullptr)))
+                    TraceRuntime("OpenXaml: Loaded handler failed\n");
                 handler->Release();
             }
         }
     }
 
+    IWeakReference* composition_owner_ = nullptr;
     std::shared_ptr<WeakReferenceState> weak_state_;
     IOpenXamlNameScope* name_scope_ = nullptr;
     HSTRING name_ = nullptr;
@@ -2720,6 +2875,8 @@ private:
         static_cast<wuxi::KeyboardNavigationMode>(0);
     LONGLONG next_event_token_ = 0;
     wux::FocusState focus_state_ = wux::FocusState_Unfocused;
+    wuxm::IRectangleGeometry* clip_ = nullptr;
+    openxaml::Element* clip_target_ = nullptr;
     wuxm::ITransform* render_transform_ = nullptr;
     IOpenXamlTransformSource* render_transform_source_ = nullptr;
     LONGLONG render_transform_token_ = 0;
@@ -3107,9 +3264,13 @@ public:
         return QueryElementInterface(iid, object);
     }
     OPENXAML_COM_BOILERPLATE()
+    ~ContentPresenterObject() override {
+        if (data_) data_->Release();
+    }
     HRESULT STDMETHODCALLTYPE get_Content(IInspectable** value) override {
         if (!value) return E_POINTER;
-        *value = nullptr;
+        *value = data_;
+        if (data_) data_->AddRef();
         if (!content_.Count()) return S_OK;
         wux::IUIElement* child = nullptr;
         HRESULT hr = content_.GetAt(0, &child);
@@ -3120,14 +3281,23 @@ public:
         return hr;
     }
     HRESULT STDMETHODCALLTYPE put_Content(IInspectable* value) override {
-        HRESULT hr = content_.Clear();
-        if (FAILED(hr) || !value) return hr;
+        // A data template receives the view model itself. Keep it out of
+        // the UIElement-only visual collection, retaining its COM identity.
+        if (value == data_ && !content_.Count()) return S_OK;
         wux::IUIElement* child = nullptr;
-        hr = value->QueryInterface(::openxaml::iid::Windows_UI_Xaml_IUIElement,
-                                   reinterpret_cast<void**>(&child));
-        if (FAILED(hr)) return E_INVALIDARG;
-        hr = content_.Append(child);
-        child->Release();
+        if (value) {
+            HRESULT hr = value->QueryInterface(::openxaml::iid::Windows_UI_Xaml_IUIElement,
+                                                reinterpret_cast<void**>(&child));
+            if (FAILED(hr) && hr != E_NOINTERFACE) return hr;
+        }
+        HRESULT hr = content_.Clear();
+        if (SUCCEEDED(hr)) {
+            if (value && !child) value->AddRef();
+            if (data_) data_->Release();
+            data_ = child ? nullptr : value;
+            if (child) hr = content_.Append(child);
+        }
+        if (child) child->Release();
         return hr;
     }
     HRESULT STDMETHODCALLTYPE get_Background(wuxm::IBrush** value) override {
@@ -3137,6 +3307,7 @@ public:
         return background_.Assign(value);
     }
 private:
+    IInspectable* data_ = nullptr;
     ChildSourced<openxaml::ContentPresenter> layout_;
     BrushProjection background_{layout_, ProjectedBrushSlot::Background};
     ChildCollection content_{{::openxaml::iid::PIID_FIVector_1_Windows__CUI__CXaml__CUIElement,
@@ -3684,6 +3855,7 @@ template <class LayoutType>
 class ContentControlObjectBase : public XamlElement,
                                  public ControlAbiBase,
                                  public abi::NotImpl_IContentControl,
+                                 public wuxc::IControlProtected,
                                  public IOpenXamlLocalizedContentTemplate,
                                  public IOpenXamlTemplateHost {
 public:
@@ -3694,6 +3866,7 @@ public:
         layout_.supplemental = &supplemental_content_;
     }
     ~ContentControlObjectBase() override {
+        if (style_key_) style_key_->Release();
         if (template_layout_) DetachFallbackVisual(*template_layout_);
         if (template_root_) template_root_->Release();
         if (fallback_header_attached_)
@@ -3763,8 +3936,8 @@ public:
                 content_label_.set_text(Utf8FromHString(text));
                 content_label_.set_font_size(layout_.font_size());
                 content_label_.set_foreground_brush(
-                    openxaml::BrushValue::SolidColor(
-                        {0xff, 0xf2, 0xf2, 0xf2}));
+                    openxaml::BrushValue::Themed(
+                        {255, 242, 242, 242}, {255, 26, 26, 26}));
                 content_label_attached_ =
                     layout_.AttachVisualChild(content_label_);
                 if (content_label_attached_)
@@ -3851,9 +4024,9 @@ public:
         label->set_font_size(member == 0 ? 14.0 : 12.0);
         label->set_horizontal_alignment(openxaml::HorizontalAlignment::Left);
         label->set_vertical_alignment(openxaml::VerticalAlignment::Top);
-        label->set_foreground_brush(openxaml::BrushValue::SolidColor(
-            member == 0 ? openxaml::Color{0xff, 0xf2, 0xf2, 0xf2}
-                        : openxaml::Color{0xff, 0xc5, 0xc5, 0xc5}));
+        label->set_foreground_brush(openxaml::BrushValue::Themed(
+            member == 0 ? openxaml::Color{255, 242, 242, 242} : openxaml::Color{255, 197, 197, 197},
+            member == 0 ? openxaml::Color{255, 26, 26, 26} : openxaml::Color{255, 90, 90, 90}));
         if (!*attached) {
             *attached = layout_.AttachVisualChild(*label);
             if (*attached) supplemental_content_.push_back(label);
@@ -3861,12 +4034,42 @@ public:
         layout_.fallback_header = &fallback_header_;
         layout_.fallback_help = &fallback_help_;
         layout_.fallback_template = true;
-        layout_.set_background_brush(openxaml::BrushValue::SolidColor(
-            {0xff, 0x2d, 0x2d, 0x2d}));
+        layout_.set_background_brush(openxaml::BrushValue::Themed(
+            {255, 45, 45, 45}, {255, 255, 255, 255}));
         layout_.InvalidateRender(true);
         return S_OK;
     }
 
+    HRESULT STDMETHODCALLTYPE get_DefaultStyleKey(IInspectable** value) override {
+        if (!value) return E_POINTER;
+        *value = style_key_;
+        if (*value) (*value)->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_DefaultStyleKey(IInspectable* value) override {
+        if (value) value->AddRef();
+        if (style_key_) style_key_->Release();
+        style_key_ = value;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetTemplateChild(HSTRING name, wux::IDependencyObject** result) override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        if (!template_root_) return S_OK;
+        wux::IFrameworkElement* root = nullptr;
+        HRESULT hr = template_root_->QueryInterface(::openxaml::iid::Windows_UI_Xaml_IFrameworkElement,
+                                                  reinterpret_cast<void**>(&root));
+        if (FAILED(hr)) return hr;
+        IInspectable* child = nullptr;
+        hr = root->FindName(name, &child);
+        root->Release();
+        if (child) {
+            hr = child->QueryInterface(::openxaml::iid::Windows_UI_Xaml_IDependencyObject,
+                                      reinterpret_cast<void**>(result));
+            child->Release();
+        }
+        return hr;
+    }
     HRESULT STDMETHODCALLTYPE SetTemplateRoot(IInspectable* value) override {
         if (template_layout_) {
             DetachFallbackVisual(*template_layout_);
@@ -3917,7 +4120,8 @@ protected:
         content_label_.set_text(text);
         content_label_.set_font_size(layout_.font_size());
         content_label_.set_foreground_brush(
-            openxaml::BrushValue::SolidColor({0xff, 0xf2, 0xf2, 0xf2}));
+            openxaml::BrushValue::Themed(
+                {255, 242, 242, 242}, {255, 26, 26, 26}));
         if (!content_label_attached_) {
             content_label_attached_ = layout_.AttachVisualChild(content_label_);
             if (content_label_attached_)
@@ -3938,6 +4142,8 @@ protected:
         return S_OK;
     }
     HRESULT QueryControlInterface(REFIID iid, void** object) {
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_IControlProtected,
+                        wuxc::IControlProtected)
         OPENXAML_QI_ARM(IID_IOpenXamlLocalizedContentTemplate,
                         IOpenXamlLocalizedContentTemplate)
         OPENXAML_QI_ARM(IID_IOpenXamlTemplateHost, IOpenXamlTemplateHost)
@@ -3951,6 +4157,7 @@ protected:
     BrushProjection background_{layout_, ProjectedBrushSlot::Background};
     wuxm::IBrush* foreground_ = nullptr;
     IInspectable* content_value_ = nullptr;
+    IInspectable* style_key_ = nullptr;
     IInspectable* template_root_ = nullptr;
     openxaml::Element* template_layout_ = nullptr;
     openxaml::TextBlock fallback_header_;
@@ -4000,6 +4207,10 @@ public:
     OPENXAML_COM_BOILERPLATE()
 };
 
+inline constexpr GUID IID_OpenXamlBooleanReference = {
+    0x3c00fd60, 0x2950, 0x5939,
+    {0xa2, 0x1a, 0x2d, 0x12, 0xc5, 0xa0, 0x1b, 0x8a}};
+
 inline constexpr GUID IID_ContentDialogAsyncOperation = {
     0x1f23bdd1, 0x06dc, 0x5be9,
     {0x9a, 0x60, 0x0b, 0x4d, 0x94, 0xd4, 0xd7, 0x2c}};
@@ -4007,11 +4218,8 @@ inline constexpr GUID IID_OpenXamlAsyncInfo = {
     0x00000036, 0x0000, 0x0000,
     {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 
-// ContentDialog.ShowAsync is consumed directly by C++/WinRT's await adapter.
-// A compatibility dialog has no interactive popup renderer yet, so it
-// completes deterministically with None while still implementing both the
-// typed operation and the IAsyncInfo contract expected of every WinRT async
-// operation.
+// A hosted operation holds itself and its dialog until the owned window
+// is destroyed. An unattached dialog has no owner and completes with None.
 class ContentDialogAsyncOperation final
     : public ComObject,
       public __FIAsyncOperation_1_Windows__CUI__CXaml__CControls__CContentDialogResult,
@@ -4043,17 +4251,37 @@ public:
         if (handler) handler->AddRef();
         if (completed_) completed_->Release();
         completed_ = handler;
+        return status_ == wf::AsyncStatus::Started ? S_OK : Notify();
+    }
+    HRESULT Notify() {
+        auto* handler = completed_;
         if (!handler) return S_OK;
-        // Keep both participants alive while application code runs.  The
-        // callback may release its last external reference to the operation.
         AddRef();
         handler->AddRef();
-        const HRESULT hr = handler->Invoke(
-            static_cast<Operation*>(this),
-            ABI::Windows::Foundation::AsyncStatus::Completed);
+        const HRESULT hr = handler->Invoke(static_cast<Operation*>(this), status_);
         handler->Release();
         Release();
         return hr;
+    }
+    HRESULT Show(HWND owner, DialogOptions options,
+                 std::function<void(bool)> on_close) {
+        status_ = wf::AsyncStatus::Started;
+        AddRef();
+        window_ = ShowDialogWindow(owner, std::move(options),
+            [this, on_close](int result, bool checked) {
+                window_ = nullptr;
+                result_ = static_cast<wuxc::ContentDialogResult>(result);
+                status_ = canceled_ ? wf::AsyncStatus::Canceled : wf::AsyncStatus::Completed;
+                on_close(checked);
+                Notify();
+                Release();
+            });
+        if (window_) return S_OK;
+        Release();
+        return E_FAIL;
+    }
+    void Hide() {
+        if (window_) SendMessageW(window_, WM_CLOSE, 0, 0);
     }
     HRESULT STDMETHODCALLTYPE get_Completed(Handler** handler) override {
         if (!handler) return E_POINTER;
@@ -4063,7 +4291,9 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetResults(wuxc::ContentDialogResult* result) override {
         if (!result) return E_POINTER;
-        *result = wuxc::ContentDialogResult_None;
+        if (status_ == wf::AsyncStatus::Started) return static_cast<HRESULT>(0x8000000e);
+        if (status_ == wf::AsyncStatus::Canceled) return E_ABORT;
+        *result = result_;
         return S_OK;
     }
 
@@ -4075,24 +4305,51 @@ public:
     HRESULT STDMETHODCALLTYPE get_Status(
         ABI::Windows::Foundation::AsyncStatus* status) override {
         if (!status) return E_POINTER;
-        *status = ABI::Windows::Foundation::AsyncStatus::Completed;
+        *status = status_;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE get_ErrorCode(HRESULT* error) override {
         if (!error) return E_POINTER;
-        *error = S_OK;
+        *error = status_ == wf::AsyncStatus::Canceled ? E_ABORT : S_OK;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE Cancel() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Cancel() override {
+        if (window_) {
+            canceled_ = true;
+            PostMessageW(window_, WM_CLOSE, 0, 0);
+        }
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE Close() override {
-        closed_ = true;
+        if (status_ == wf::AsyncStatus::Started) return static_cast<HRESULT>(0x8000000e);
+        if (completed_) completed_->Release();
+        completed_ = nullptr;
         return S_OK;
     }
 
 private:
     Handler* completed_ = nullptr;
-    bool closed_ = false;
+    HWND window_ = nullptr;
+    bool canceled_ = false;
+    wf::AsyncStatus status_ = wf::AsyncStatus::Completed;
+    wuxc::ContentDialogResult result_ = wuxc::ContentDialogResult_None;
 };
+
+// A ContentDialog body may be a stack of text blocks (including
+// warning text and a scrollable preview), or a single boxed string.
+inline void CollectText(openxaml::Element* element, std::wstring& result) {
+    if (!element || element->visibility() == openxaml::Visibility::Collapsed) return;
+    if (auto* block = dynamic_cast<openxaml::TextBlock*>(element)) {
+        HSTRING text = nullptr;
+        if (!block->text().empty() && SUCCEEDED(HStringFromUtf8(block->text(), &text))) {
+            if (!result.empty()) result.append(L"\r\n");
+            result.append(WindowsGetStringRawBuffer(text, nullptr), WindowsGetStringLen(text));
+            WindowsDeleteString(text);
+        }
+        return;
+    }
+    for (auto* child : element->Children()) CollectText(child, result);
+}
 
 class ContentDialogObject final
     : public ContentControlObjectBase<openxaml::ContentControl>,
@@ -4101,6 +4358,10 @@ class ContentDialogObject final
       public abi::NotImpl_IContentDialog3 {
 public:
     using PrimaryInterface = wuxc::IContentDialog;
+    ContentDialogObject() {
+        // A popup is never a full-size, transparent input target in its owner.
+        layout_.set_visibility(openxaml::Visibility::Collapsed);
+    }
     ~ContentDialogObject() override {
         auto release = [](auto*& value) {
             if (value) value->Release();
@@ -4259,17 +4520,20 @@ public:
         __FITypedEventHandler_2_Windows__CUI__CXaml__CControls__CContentDialog_Windows__CUI__CXaml__CControls__CContentDialogButtonClickEventArgs)
 #undef OPENXAML_DIALOG_EVENT
 
-    HRESULT STDMETHODCALLTYPE Hide() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Hide() override {
+        if (active_) active_->Hide();
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE ShowAsync(
         __FIAsyncOperation_1_Windows__CUI__CXaml__CControls__CContentDialogResult**
             operation) override {
-        return CreateCompletedOperation(operation);
+        return StartOperation(operation);
     }
     HRESULT STDMETHODCALLTYPE ShowAsyncWithPlacement(
         wuxc::ContentDialogPlacement,
         __FIAsyncOperation_1_Windows__CUI__CXaml__CControls__CContentDialogResult**
             operation) override {
-        return CreateCompletedOperation(operation);
+        return StartOperation(operation);
     }
 
 private:
@@ -4285,14 +4549,104 @@ private:
         target = value;
         return S_OK;
     }
-    static HRESULT CreateCompletedOperation(
-        __FIAsyncOperation_1_Windows__CUI__CXaml__CControls__CContentDialogResult**
-            operation) {
-        if (!operation) return E_POINTER;
-        *operation = new (std::nothrow) ContentDialogAsyncOperation();
-        return *operation ? S_OK : E_OUTOFMEMORY;
+    static std::wstring Label(IInspectable* boxed) {
+        wf::IPropertyValue* property = nullptr;
+        if (!boxed || FAILED(boxed->QueryInterface(
+                ::openxaml::iid::Windows_Foundation_IPropertyValue,
+                reinterpret_cast<void**>(&property)))) return {};
+        HSTRING text = nullptr;
+        (void)property->GetString(&text);
+        std::wstring result(WindowsGetStringRawBuffer(text, nullptr));
+        WindowsDeleteString(text);
+        property->Release();
+        return result;
     }
 
+    HRESULT StartOperation(ContentDialogAsyncOperation::Operation** operation) {
+        if (!operation) return E_POINTER;
+        *operation = nullptr;
+        if (active_) return static_cast<HRESULT>(0x8000000e);
+        auto* next = new (std::nothrow) ContentDialogAsyncOperation();
+        if (!next) return E_OUTOFMEMORY;
+        wux::IXamlRoot* root = nullptr;
+        const bool hosted = SUCCEEDED(get_XamlRoot(&root)) && root;
+        if (root) root->Release();
+        HWND owner = GetActiveWindow();
+        if (hosted && owner) {
+            DialogOptions options;
+            options.title = Label(title_);
+            options.buttons[0] = WindowsGetStringRawBuffer(close_button_text_, nullptr);
+            options.buttons[1] = WindowsGetStringRawBuffer(primary_button_text_, nullptr);
+            options.buttons[2] = WindowsGetStringRawBuffer(secondary_button_text_, nullptr);
+            options.enabled[1] = primary_button_enabled_;
+            options.enabled[2] = secondary_button_enabled_;
+            options.default_button = default_button_ == wuxc::ContentDialogButton_Close
+                ? 0 : static_cast<int>(default_button_);
+            wux::ElementTheme theme{};
+            get_RequestedTheme(&theme);
+            options.dark = theme != wux::ElementTheme_Light;
+            IInspectable* content = nullptr;
+            get_Content(&content);
+            wuxcp::IToggleButton* check = nullptr;
+            if (content) {
+                options.body = Label(content);
+                if (SUCCEEDED(content->QueryInterface(
+                        ::openxaml::iid::Windows_UI_Xaml_Controls_Primitives_IToggleButton,
+                        reinterpret_cast<void**>(&check)))) {
+                    wuxc::IContentControl* control = nullptr;
+                    if (SUCCEEDED(content->QueryInterface(
+                            ::openxaml::iid::Windows_UI_Xaml_Controls_IContentControl,
+                            reinterpret_cast<void**>(&control)))) {
+                        IInspectable* label = nullptr;
+                        control->get_Content(&label);
+                        options.check = Label(label);
+                        if (label) label->Release();
+                        control->Release();
+                    }
+                } else if (options.body.empty()) {
+                    IOpenXamlNative* native = nullptr;
+                    if (SUCCEEDED(content->QueryInterface(IID_IOpenXamlNative,
+                            reinterpret_cast<void**>(&native)))) {
+                        CollectText(native->LayoutElement(), options.body);
+                        native->Release();
+                    }
+                }
+                content->Release();
+            }
+            active_ = next;
+            AddRef();
+            const auto closed = [this, check](bool checked) {
+                active_ = nullptr;
+                if (check) {
+                    if (checked && BoxingStatics()) {
+                        IInspectable* boxed = nullptr;
+                        if (SUCCEEDED(BoxingStatics()->CreateBoolean(true, &boxed))) {
+                            __FIReference_1_boolean* value = nullptr;
+                            if (SUCCEEDED(boxed->QueryInterface(
+                                    IID_OpenXamlBooleanReference, reinterpret_cast<void**>(&value)))) {
+                                check->put_IsChecked(value);
+                                value->Release();
+                            }
+                            boxed->Release();
+                        }
+                    }
+                    check->Release();
+                }
+                Release();
+            };
+            TraceRuntime("OpenXaml: showing hosted ContentDialog\n");
+            const HRESULT hr = next->Show(owner, std::move(options), closed);
+            if (FAILED(hr)) {
+                closed(false);
+                next->Release();
+                return hr;
+            }
+        }
+        *operation = next;
+        return S_OK;
+    }
+
+    ContentDialogAsyncOperation* active_ = nullptr; // held by its popup
     IInspectable* title_ = nullptr;
     wux::IDataTemplate* title_template_ = nullptr;
     HSTRING primary_button_text_ = nullptr;
@@ -5076,6 +5430,70 @@ struct IMuxcBreadcrumbBar : IInspectable {
     virtual HRESULT STDMETHODCALLTYPE remove_ItemClicked(EventRegistrationToken) = 0;
 };
 
+// Microsoft.UI.Xaml 2.8.4 declares the container on the second interface.
+struct IMuxcNavigationViewItemInvokedEventArgs : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_InvokedItem(IInspectable**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsSettingsInvoked(boolean*) = 0;
+};
+struct IMuxcNavigationViewItemInvokedEventArgs2 : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_InvokedItemContainer(IMuxcNavigationViewItemBase**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_RecommendedNavigationTransitionInfo(IInspectable**) = 0;
+};
+struct NavigationInvokedHandler : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Invoke(IMuxcNavigationView*,
+        IMuxcNavigationViewItemInvokedEventArgs*) = 0;
+};
+
+class NavigationInvokedArgs final : public ComObject,
+                                   public IMuxcNavigationViewItemInvokedEventArgs,
+                                   public IMuxcNavigationViewItemInvokedEventArgs2 {
+public:
+    explicit NavigationInvokedArgs(IInspectable* item) : item_(item) { item_->AddRef(); }
+    ~NavigationInvokedArgs() override { item_->Release(); }
+    const wchar_t* RuntimeClassName() const override {
+        return L"Microsoft.UI.Xaml.Controls.NavigationViewItemInvokedEventArgs";
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        constexpr GUID first = {0x074cebaa,0x5d05,0x547b,{0x8c,0xd6,0xd1,0x9a,0xc2,0xd9,0xbb,0x3b}};
+        constexpr GUID second = {0xf4b3eda4,0x3333,0x51ed,{0x92,0x51,0x9c,0xf4,0x79,0xf1,0x55,0xc3}};
+        OPENXAML_QI_ARM(IID_IUnknown, IMuxcNavigationViewItemInvokedEventArgs)
+        OPENXAML_QI_ARM(::openxaml::iid::IInspectable, IMuxcNavigationViewItemInvokedEventArgs)
+        OPENXAML_QI_ARM(first, IMuxcNavigationViewItemInvokedEventArgs)
+        OPENXAML_QI_ARM(second, IMuxcNavigationViewItemInvokedEventArgs2)
+        *object = nullptr;
+        return TraceQueryInterfaceMiss(RuntimeClassName(), iid);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE get_InvokedItem(IInspectable** value) override {
+        if (!value) return E_POINTER;
+        *value = nullptr;
+        wuxc::IContentControl* control = nullptr;
+        HRESULT hr = item_->QueryInterface(::openxaml::iid::Windows_UI_Xaml_Controls_IContentControl,
+                                             reinterpret_cast<void**>(&control));
+        if (SUCCEEDED(hr)) {
+            hr = control->get_Content(value);
+            control->Release();
+        }
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE get_IsSettingsInvoked(boolean* value) override {
+        if (!value) return E_POINTER;
+        *value = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_InvokedItemContainer(IMuxcNavigationViewItemBase** value) override {
+        return item_->QueryInterface(IID_IMuxcNavigationViewItemBase, reinterpret_cast<void**>(value));
+    }
+    HRESULT STDMETHODCALLTYPE get_RecommendedNavigationTransitionInfo(IInspectable** value) override {
+        if (!value) return E_POINTER;
+        *value = nullptr;
+        return S_OK;
+    }
+private:
+    IInspectable* item_;
+};
+
 class NavigationViewObject final
     : public ContentControlObjectBase<openxaml::NavigationView>,
       public IMuxcNavigationView,
@@ -5092,6 +5510,9 @@ public:
                          ::openxaml::iid::PIID_FIIterator_1_IInspectable},
                         L"Microsoft.UI.Xaml.Controls.NavigationView.FooterMenuItems", this) {}
     ~NavigationViewObject() override {
+        StopWatchingMenu();
+        ClearMenu();
+        for (auto& pair : invoked_) pair.second->Release();
         WindowsDeleteString(pane_title_);
         for (auto* value : {footer_source_, pane_footer_, header_, header_template_,
                             pane_toggle_style_, selected_item_, menu_source_,
@@ -5175,7 +5596,25 @@ public:
     OPENXAML_NAV_OBJECT(Header, header_)
     OPENXAML_NAV_OBJECT(HeaderTemplate, header_template_)
     OPENXAML_NAV_OBJECT(PaneToggleButtonStyle, pane_toggle_style_)
-    OPENXAML_NAV_OBJECT(MenuItemsSource, menu_source_)
+    HRESULT STDMETHODCALLTYPE get_MenuItemsSource(void** value) override {
+        return GetObject(menu_source_, value);
+    }
+    HRESULT STDMETHODCALLTYPE put_MenuItemsSource(void* source) override {
+        StopWatchingMenu();
+        HRESULT hr = PutObject(menu_source_, static_cast<IInspectable*>(source));
+        if (FAILED(hr)) return hr;
+        if (menu_source_ && SUCCEEDED(menu_source_->QueryInterface(
+                ::openxaml::iid::PIID_FIObservableVector_1_IInspectable,
+                reinterpret_cast<void**>(&observed_menu_)))) {
+            auto* listener = new (std::nothrow) MenuListener(this);
+            if (!listener) return E_OUTOFMEMORY;
+            hr = observed_menu_->add_VectorChanged(listener, &menu_token_);
+            listener->Release();
+            if (FAILED(hr)) return hr;
+        }
+        RefreshMenu();
+        return S_OK;
+    }
     OPENXAML_NAV_OBJECT(AutoSuggestBox, auto_suggest_box_)
     OPENXAML_NAV_OBJECT(MenuItemTemplate, item_template_)
     OPENXAML_NAV_OBJECT(MenuItemTemplateSelector, item_template_selector_)
@@ -5253,7 +5692,12 @@ public:
         return RemoveEvent(token);                                         \
     }
     OPENXAML_NAV_EVENT(SelectionChanged)
-    OPENXAML_NAV_EVENT(ItemInvoked)
+    HRESULT STDMETHODCALLTYPE add_ItemInvoked(void* handler, EventRegistrationToken* token) override {
+        return AddTypedEvent(static_cast<NavigationInvokedHandler*>(handler), token, invoked_);
+    }
+    HRESULT STDMETHODCALLTYPE remove_ItemInvoked(EventRegistrationToken token) override {
+        return RemoveTypedEvent(token, invoked_);
+    }
     OPENXAML_NAV_EVENT(DisplayModeChanged)
     OPENXAML_NAV_EVENT(BackRequested)
     OPENXAML_NAV_EVENT(PaneClosed)
@@ -5266,7 +5710,125 @@ public:
     HRESULT STDMETHODCALLTYPE Expand(void*) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE Collapse(void*) override { return S_OK; }
 
+    void InvokeIslandTapEvent(IslandTapEventKind kind,
+                              wuxi::ITappedRoutedEventArgs* args) noexcept override {
+        ContentControlObjectBase<openxaml::NavigationView>::InvokeIslandTapEvent(kind, args);
+        if (!args || kind != IslandTapEventKind::Tapped) return;
+        wf::Point pos{};
+        if (FAILED(args->GetPosition(static_cast<wux::IUIElement*>(this), &pos))) return;
+        for (const auto& entry : entries_) {
+            auto slot = entry.layout->layout_slot();
+            if (pos.X < slot.x || pos.X >= slot.x + slot.width ||
+                pos.Y < slot.y || pos.Y >= slot.y + slot.height) continue;
+            if (!dynamic_cast<openxaml::NavigationViewItem*>(entry.layout)) return;
+            auto* item = entry.item;
+            auto* event = new (std::nothrow) NavigationInvokedArgs(item);
+            if (!event) return;
+            auto snapshot = invoked_;
+            for (auto& pair : snapshot) pair.second->AddRef();
+            for (auto& pair : snapshot) {
+                if (FAILED(pair.second->Invoke(static_cast<IMuxcNavigationView*>(this), event)))
+                    TraceRuntime("OpenXaml: NavigationView.ItemInvoked failed\n");
+                pair.second->Release();
+            }
+            put_SelectedItem(item);
+            event->Release();
+            args->put_Handled(1);
+            return;
+        }
+    }
+
 private:
+    // Terminal appends profiles after assigning the observable source.
+    // The source holds the listener. Revoke it before releasing the view.
+    struct MenuListener final : __FVectorChangedEventHandler_1_IInspectable {
+        explicit MenuListener(NavigationViewObject* owner) : view(owner) {}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            constexpr GUID changed = {0xb423a801, 0xd35e, 0x56b9,
+                {0x81, 0x3b, 0x00, 0x88, 0x95, 0x36, 0xcb, 0x98}};
+            if (iid != IID_IUnknown && iid != changed)
+                return E_NOINTERFACE;
+            *out = static_cast<__FVectorChangedEventHandler_1_IInspectable*>(this);
+            AddRef();
+            return S_OK;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
+        ULONG STDMETHODCALLTYPE Release() override {
+            auto count = InterlockedDecrement(&refs);
+            if (!count) delete this;
+            return count;
+        }
+        HRESULT STDMETHODCALLTYPE Invoke(__FIObservableVector_1_IInspectable*,
+                                          wf::Collections::IVectorChangedEventArgs*) override {
+            try { view->RefreshMenu(); }
+            catch (...) { return E_FAIL; }
+            return S_OK;
+        }
+        NavigationViewObject* view;
+        LONG refs = 1;
+    };
+    void StopWatchingMenu() {
+        if (!observed_menu_) return;
+        observed_menu_->remove_VectorChanged(menu_token_);
+        observed_menu_->Release();
+        observed_menu_ = nullptr;
+        menu_token_ = {};
+    }
+    __FIObservableVector_1_IInspectable* observed_menu_ = nullptr;
+    EventRegistrationToken menu_token_{};
+
+    struct Entry {
+        IInspectable* item;
+        openxaml::Element* layout;
+    };
+    void ClearMenu() {
+        for (const auto& entry : entries_) {
+            DetachFallbackVisual(*entry.layout);
+            entry.item->Release();
+        }
+        entries_.clear();
+    }
+    void AddMenuEntry(IInspectable* item) {
+        IOpenXamlNative* native = nullptr;
+        if (!item || FAILED(item->QueryInterface(IID_IOpenXamlNative,
+                                                 reinterpret_cast<void**>(&native)))) return;
+        auto* child = native->LayoutElement();
+        if (child && AttachFallbackVisual(*child)) {
+            item->AddRef();
+            entries_.push_back({item, child});
+            if (auto* control = dynamic_cast<openxaml::Control*>(child)) {
+                control->set_padding({14, 0, 6, 0});
+                control->set_vertical_content_alignment(openxaml::VerticalAlignment::Center);
+            }
+        }
+        native->Release();
+    }
+    void RefreshMenu() {
+        ClearMenu();
+        __FIVector_1_IInspectable* source = nullptr;
+        if (menu_source_ && SUCCEEDED(menu_source_->QueryInterface(
+                ::openxaml::iid::PIID_FIVector_1_IInspectable, reinterpret_cast<void**>(&source)))) {
+            UINT32 count = 0;
+            source->get_Size(&count);
+            for (UINT32 i = 0; i < count; ++i) {
+                IInspectable* item = nullptr;
+                if (SUCCEEDED(source->GetAt(i, &item)) && item) {
+                    AddMenuEntry(item);
+                    item->Release();
+                }
+            }
+            source->Release();
+        } else {
+            for (auto* item : menu_items_.Projected()) AddMenuEntry(item);
+        }
+        for (auto* item : footer_items_.Projected()) AddMenuEntry(item);
+        layout_.NotifyVisualStructureChanged();
+    }
+    std::vector<Entry> entries_;
+    std::map<LONGLONG, NavigationInvokedHandler*> invoked_;
+
     static HRESULT GetObject(IInspectable* object, void** value) {
         if (!value) return E_POINTER;
         *value = object;
@@ -5388,7 +5950,19 @@ public:
     OPENXAML_NAV_ITEM_BOOL(IsExpanded, is_expanded_)
     OPENXAML_NAV_ITEM_BOOL(HasUnrealizedChildren, unrealized_children_)
     OPENXAML_NAV_ITEM_BOOL(IsChildSelected, child_selected_)
-    OPENXAML_NAV_ITEM_BOOL(IsSelected, is_selected_)
+    HRESULT STDMETHODCALLTYPE get_IsSelected(boolean* value) override {
+        if (!value) return E_POINTER;
+        *value = is_selected_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_IsSelected(boolean value) override {
+        is_selected_ = value;
+        layout_.set_background_brush(openxaml::BrushValue::Themed(
+            value ? openxaml::Color{255, 63, 63, 63} : openxaml::Color{},
+            value ? openxaml::Color{255, 226, 226, 226} : openxaml::Color{}));
+        layout_.InvalidateRender(false);
+        return S_OK;
+    }
 #undef OPENXAML_NAV_ITEM_BOOL
     HRESULT STDMETHODCALLTYPE get_CompactPaneLength(DOUBLE* value) override {
         if (!value) return E_POINTER; *value = 48.0; return S_OK;
@@ -5546,12 +6120,12 @@ public:
                       ::openxaml::iid::PIID_FIIterator_1_IInspectable},
                      L"Microsoft.UI.Xaml.Controls.TabView.TabItems", this) {
         layout_.supplemental = &visual_children_;
-        layout_.set_background_brush(openxaml::BrushValue::SolidColor(
-            {0xff, 0x20, 0x20, 0x20}));
+        layout_.set_background_brush(openxaml::BrushValue::Themed(
+            {255, 46, 46, 46}, {255, 242, 242, 242}));
     }
     ~TabViewObject() override {
         for (IInspectable* item : tab_items_.Projected())
-            ClearCloseCallback(item);
+            ClearTabCallbacks(item);
         for (auto& [_, handler] : tab_close_requested_handlers_)
             handler->lpVtbl->Release(handler);
         for (auto& [_, handler] : selection_changed_handlers_)
@@ -5572,18 +6146,24 @@ public:
     }
     OPENXAML_COM_BOILERPLATE()
 
-#define OPENXAML_MUXC_INT(name, field)                                      \
-    HRESULT STDMETHODCALLTYPE get_##name(INT32* value) override {           \
-        if (!value) return E_POINTER;                                        \
-        *value = field;                                                      \
-        return S_OK;                                                         \
-    }                                                                        \
-    HRESULT STDMETHODCALLTYPE put_##name(INT32 value) override {             \
-        field = value; return S_OK;                                          \
+    HRESULT STDMETHODCALLTYPE get_TabWidthMode(INT32* value) override {
+        if (!value) return E_POINTER;
+        *value = static_cast<INT32>(layout_.width_mode());
+        return S_OK;
     }
-    OPENXAML_MUXC_INT(TabWidthMode, tab_width_mode_)
-    OPENXAML_MUXC_INT(CloseButtonOverlayMode, close_button_overlay_mode_)
-#undef OPENXAML_MUXC_INT
+    HRESULT STDMETHODCALLTYPE put_TabWidthMode(INT32 value) override {
+        layout_.set_width_mode(static_cast<openxaml::TabViewWidthMode>(value));
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_CloseButtonOverlayMode(INT32* value) override {
+        if (!value) return E_POINTER;
+        *value = close_button_overlay_mode_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_CloseButtonOverlayMode(INT32 value) override {
+        close_button_overlay_mode_ = value;
+        return S_OK;
+    }
 
 #define OPENXAML_MUXC_BOOL(name, field)                                     \
     HRESULT STDMETHODCALLTYPE get_##name(boolean* value) override {         \
@@ -5716,9 +6296,6 @@ public:
     }
     OPENXAML_MUXC_EVENT(TabDroppedOutside)
     OPENXAML_MUXC_EVENT(AddTabButtonClick)
-    OPENXAML_MUXC_EVENT(TabItemsChanged)
-    OPENXAML_MUXC_EVENT(TabDragStarting)
-    OPENXAML_MUXC_EVENT(TabDragCompleted)
     OPENXAML_MUXC_EVENT(TabStripDragOver)
     OPENXAML_MUXC_EVENT(TabStripDrop)
 #undef OPENXAML_MUXC_EVENT
@@ -5757,7 +6334,101 @@ public:
         return RemoveTypedEvent(token, selection_changed_handlers_);
     }
 
+#define OPENXAML_TAB_EVENT(name, listeners)                                    \
+    HRESULT STDMETHODCALLTYPE add_##name(void* handler, EventRegistrationToken* token) override { \
+        return AddTypedEvent(static_cast<TabHandler*>(handler), token, listeners); \
+    }                                                                         \
+    HRESULT STDMETHODCALLTYPE remove_##name(EventRegistrationToken token) override { \
+        return RemoveTypedEvent(token, listeners);                              \
+    }
+    OPENXAML_TAB_EVENT(TabItemsChanged, changed_)
+    OPENXAML_TAB_EVENT(TabDragStarting, starting_)
+    OPENXAML_TAB_EVENT(TabDragCompleted, completed_)
+#undef OPENXAML_TAB_EVENT
+
+    void InvokeIslandPointerEvent(IslandPointerEventKind kind,
+                                  wuxi::IPointerRoutedEventArgs* args) noexcept override {
+        ContentControlObjectBase<openxaml::TabView>::InvokeIslandPointerEvent(kind, args);
+        using namespace ABI::Windows::UI::Input;
+        if (kind == IslandPointerEventKind::Canceled) drag_index_ = -1;
+        if (!args || !can_reorder_tabs_ || (kind != IslandPointerEventKind::Pressed &&
+            kind != IslandPointerEventKind::Released)) return;
+        try {
+            const INT32 previous = std::exchange(drag_index_, -1);
+            IPointerPoint* point = nullptr;
+            if (FAILED(args->GetCurrentPoint(static_cast<wux::IUIElement*>(this), &point)) ||
+                !point) return;
+            wf::Point position{};
+            point->get_Position(&position);
+            PointerUpdateKind update{};
+            IPointerPointProperties* properties = nullptr;
+            if (SUCCEEDED(point->get_Properties(&properties)) && properties) {
+                properties->get_PointerUpdateKind(&update);
+                properties->Release();
+            }
+            point->Release();
+            const INT32 index = TabAt(position);
+            if (index < 0) return;
+            if (update == PointerUpdateKind_LeftButtonPressed) {
+                drag_index_ = index;
+                drag_x_ = position.X;
+            } else if (update == PointerUpdateKind_LeftButtonReleased &&
+                       previous >= 0 && index != previous &&
+                       std::abs(position.X - drag_x_) >= GetSystemMetrics(SM_CXDRAG)) {
+                if (Reorder(previous, index)) args->put_Handled(1);
+            }
+        } catch (...) { TraceRuntime("OpenXaml: tab reorder failed\n"); }
+    }
+
 private:
+    INT32 TabAt(wf::Point point) const {
+        INT32 index = 0;
+        for (auto* child : visual_children_) {
+            if (!dynamic_cast<openxaml::TabViewItem*>(child)) continue;
+            const auto rect = child->render_bounds();
+            if (point.X >= rect.x && point.X < rect.x + rect.width &&
+                point.Y >= rect.y && point.Y < rect.y + rect.height) return index;
+            ++index;
+        }
+        return -1;
+    }
+
+    bool Reorder(UINT32 from, UINT32 to) {
+        using namespace ABI::Windows::Foundation::Collections;
+        if (to >= tab_items_.Count() || from >= tab_items_.Count()) return false;
+        auto* const item = tab_items_.Projected()[from];
+        auto* const sender = static_cast<IMuxcTabView*>(this);
+        auto* start = new TabDragEvent(item);
+        auto* finish = new TabDragEvent(item, true);
+        auto* removed = new TabCollectionChange(CollectionChange_ItemRemoved, from);
+        auto* inserted = new TabCollectionChange(CollectionChange_ItemInserted, to);
+        // Keep the tab alive while it is outside the collection. Terminal
+        // synchronizes its model using both indices before selecting the drop.
+        starting_.Raise(sender, static_cast<TabDragStartingArgs*>(start));
+        if (!start->cancelled && from < tab_items_.Count() && to < tab_items_.Count() &&
+            tab_items_.Projected()[from] == item && SUCCEEDED(tab_items_.RemoveAt(from))) {
+            if (SUCCEEDED(tab_items_.InsertAt(to, item))) {
+                changed_.Raise(sender, removed);
+                changed_.Raise(sender, inserted);
+                finish->moved = true;
+            } else {
+                (void)tab_items_.InsertAt(from, item);
+            }
+        }
+        completed_.Raise(sender, static_cast<TabDragCompletedArgs*>(finish));
+        const bool moved = finish->moved;
+        if (moved) (void)put_SelectedItem(item);
+        inserted->Release();
+        removed->Release();
+        finish->Release();
+        start->Release();
+        return moved;
+    }
+
+    TabHandlers starting_, changed_, completed_;
+    INT32 drag_index_ = -1;
+    float drag_x_ = 0;
+
     bool IsHosted() {
         wux::IXamlRoot* root = nullptr;
         const bool hosted = SUCCEEDED(get_XamlRoot(&root)) && root;
@@ -5780,6 +6451,11 @@ private:
             auto* const element = native->LayoutElement();
             visual_children_.push_back(element);
             if (auto* const tab = dynamic_cast<openxaml::TabViewItem*>(element)) {
+                tab->SetSelectionRequested([this, value] {
+                    AddRef();
+                    (void)put_SelectedItem(value);
+                    Release();
+                });
                 tab->SetCloseRequested([this, value] {
                     RaiseTabCloseRequested(value);
                 });
@@ -5788,13 +6464,14 @@ private:
         }
     }
 
-    static void ClearCloseCallback(IInspectable* value) {
+    static void ClearTabCallbacks(IUnknown* value) {
         if (!value) return;
         IOpenXamlNative* native = nullptr;
         if (SUCCEEDED(value->QueryInterface(
                 IID_IOpenXamlNative, reinterpret_cast<void**>(&native))) && native) {
             if (auto* const tab =
                     dynamic_cast<openxaml::TabViewItem*>(native->LayoutElement())) {
+                tab->SetSelectionRequested({});
                 tab->SetCloseRequested({});
             }
             native->Release();
@@ -5846,6 +6523,21 @@ private:
         return S_OK;
     }
 
+    void OnOwnedCollectionRemoving(IUnknown* removed) override {
+        ClearTabCallbacks(removed);
+        XamlElement::OnOwnedCollectionRemoving(removed);
+    }
+
+    static void SetItemSelected(IInspectable* item, boolean selected) {
+        wuxcp::ISelectorItem* selector = nullptr;
+        if (item && SUCCEEDED(item->QueryInterface(
+                ::openxaml::iid::Windows_UI_Xaml_Controls_Primitives_ISelectorItem,
+                reinterpret_cast<void**>(&selector)))) {
+            (void)selector->put_IsSelected(selected);
+            selector->Release();
+        }
+    }
+
     void OnOwnedCollectionChanged(IUnknown* added) override {
         RebuildVisualChildren();
         XamlElement::OnOwnedCollectionChanged(added);
@@ -5892,6 +6584,8 @@ private:
         IInspectable* const removed = selected_item_;
         selected_item_ = item;
         selected_index_ = index;
+        SetItemSelected(removed, 0);
+        SetItemSelected(item, 1);
 
         HRESULT result = S_OK;
         auto* const sender = static_cast<IInspectable*>(
@@ -5920,7 +6614,6 @@ private:
         return S_OK;
     }
 
-    INT32 tab_width_mode_ = 0;
     INT32 close_button_overlay_mode_ = 0;
     INT32 selected_index_ = 0;
     boolean add_button_visible_ = 1;
@@ -5985,31 +6678,45 @@ public:
     TabViewItemObject() {
         label_.set_text("Terminal");
         label_.set_font_size(12.0);
-        label_.set_foreground_brush(openxaml::BrushValue::SolidColor(
-            {0xff, 0xf2, 0xf2, 0xf2}));
-        close_label_.set_text("x");
-        close_label_.set_font_size(14.0);
-        close_label_.set_foreground_brush(openxaml::BrushValue::SolidColor(
-            {0xff, 0xf2, 0xf2, 0xf2}));
-        close_label_.set_box_size({32.0, 32.0});
+        label_.set_foreground_brush(openxaml::BrushValue::Themed(
+            {255, 242, 242, 242}, {255, 26, 26, 26}));
+        close_label_.set_text(u8"\uE711");
+        close_label_.set_font_family("Segoe Fluent Icons, Segoe MDL2 Assets");
+        close_label_.set_font_size(12.0);
+        close_label_.set_horizontal_alignment(openxaml::HorizontalAlignment::Center);
+        close_label_.set_vertical_alignment(openxaml::VerticalAlignment::Center);
+        close_label_.SetValue(openxaml::TextWeightProperty(),
+                              static_cast<int>(openxaml::TextWeight::Normal));
+        close_label_.set_foreground_brush(openxaml::BrushValue::Themed(
+            {255, 242, 242, 242}, {255, 26, 26, 26}));
         icon_.set_width(16.0);
         icon_.set_height(16.0);
         icon_.set_visibility(openxaml::Visibility::Collapsed);
-        SetSelectedVisual(false);
+        layout_.set_font_size(12.0);
         layout_.include_source = false;
-        visual_children_.push_back(&label_);
+        // Prefer the Windows 11 UI family when the platform supports
+        // optical sizing. Classic Segoe UI remains an explicit fallback.
+        presenter_.SetValue(openxaml::FontFamilyProperty(),
+                            std::string("Segoe UI Variable, Segoe UI"));
+        header_children_.push_back(&label_);
+        presenter_.supplemental = &header_children_;
+        visual_children_.push_back(&presenter_);
         visual_children_.push_back(&close_label_);
         visual_children_.push_back(&icon_);
         layout_.supplemental = &visual_children_;
-        (void)layout_.AttachVisualChild(label_);
+        (void)layout_.AttachVisualChild(presenter_);
+        (void)presenter_.AttachVisualChild(label_);
         (void)layout_.AttachVisualChild(close_label_);
         (void)layout_.AttachVisualChild(icon_);
     }
     ~TabViewItemObject() override {
         layout_.SetCloseRequested({});
+        if (header_children_.front() != &label_)
+            presenter_.DetachVisualChild(*header_children_.front());
         layout_.DetachVisualChild(icon_);
         layout_.DetachVisualChild(close_label_);
-        layout_.DetachVisualChild(label_);
+        presenter_.DetachVisualChild(label_);
+        layout_.DetachVisualChild(presenter_);
         if (header_) header_->Release();
         if (header_template_) header_template_->Release();
         if (icon_source_) icon_source_->Release();
@@ -6041,7 +6748,35 @@ public:
         field = next;                                                        \
         return S_OK;                                                         \
     }
-    OPENXAML_TAB_ITEM_OBJECT(Header, header_)
+    HRESULT STDMETHODCALLTYPE get_Header(void** value) override {
+        if (!value) return E_POINTER;
+        if (header_) header_->AddRef();
+        *value = header_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_Header(void* value) override {
+        auto* next = static_cast<IInspectable*>(value);
+        if (next == header_) return S_OK;
+        // A projected header can itself own focusable, editable children.
+        // Keep it in the tab's visual tree so its routed events reach the host.
+        openxaml::Element* visual = &label_;
+        IOpenXamlNative* native = nullptr;
+        if (next && SUCCEEDED(next->QueryInterface(IID_IOpenXamlNative,
+                reinterpret_cast<void**>(&native)))) {
+            auto* element = native->LayoutElement();
+            if (element && (element == header_children_.front() ||
+                            presenter_.AttachVisualChild(*element))) visual = element;
+            native->Release();
+        }
+        auto* previous = header_children_.front();
+        if (previous != &label_ && previous != visual) presenter_.DetachVisualChild(*previous);
+        header_children_.front() = visual;
+        if (next) next->AddRef();
+        if (header_) header_->Release();
+        header_ = next;
+        layout_.NotifyVisualStructureChanged();
+        return S_OK;
+    }
     OPENXAML_TAB_ITEM_OBJECT(HeaderTemplate, header_template_)
 #undef OPENXAML_TAB_ITEM_OBJECT
 
@@ -6087,7 +6822,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE put_IsSelected(boolean value) override {
         is_selected_ = value != 0;
-        SetSelectedVisual(is_selected_);
+        layout_.set_selected(is_selected_);
         return S_OK;
     }
 
@@ -6117,50 +6852,106 @@ public:
     void InvokeIslandPointerEvent(
         IslandPointerEventKind kind,
         wuxi::IPointerRoutedEventArgs* args) noexcept override {
-        if (is_closable_ && kind == IslandPointerEventKind::Released && args) {
-            try {
-                ABI::Windows::UI::Input::IPointerPoint* point = nullptr;
-                wf::Point position{};
-                if (SUCCEEDED(args->GetCurrentPoint(
-                        static_cast<wux::IUIElement*>(this), &point)) &&
-                    point && SUCCEEDED(point->get_Position(&position)) &&
-                    position.X >= layout_.render_size().width - 32.0f) {
-                    point->Release();
-                    layout_.RequestClose();
-                    (void)args->put_Handled(1);
+        using namespace ABI::Windows::UI::Input;
+        if (kind == IslandPointerEventKind::CaptureLost ||
+            kind == IslandPointerEventKind::Canceled) middle_pressed_ = false;
+        if ((kind == IslandPointerEventKind::Released ||
+             kind == IslandPointerEventKind::Pressed) && args) {
+            IPointerPoint* point = nullptr;
+            if (SUCCEEDED(args->GetCurrentPoint(
+                    static_cast<wux::IUIElement*>(this), &point)) && point) {
+                IPointerPointProperties* properties = nullptr;
+                PointerUpdateKind update{};
+                if (SUCCEEDED(point->get_Properties(&properties)) && properties) {
+                    (void)properties->get_PointerUpdateKind(&update);
+                    properties->Release();
+                }
+                point->Release();
+                // The original tab owns the entire middle click, even when
+                // released over the shell. Let Terminal handle non-closable
+                // tabs through its own PointerPressed hook.
+                if (update == PointerUpdateKind_MiddleButtonPressed && is_closable_ &&
+                    IsControlEnabled()) {
+                    wuxi::IPointer* pointer = nullptr;
+                    if (SUCCEEDED(args->get_Pointer(&pointer)) && pointer) {
+                        boolean captured = 0;
+                        (void)CapturePointer(pointer, &captured);
+                        pointer->Release();
+                        middle_pressed_ = captured;
+                        if (captured) {
+                            args->put_Handled(1);
+                            return;
+                        }
+                    }
+                }
+                if (update == PointerUpdateKind_MiddleButtonReleased && middle_pressed_) {
+                    middle_pressed_ = false;
+                    args->put_Handled(1);
+                    (void)ReleasePointerCaptures();
+                    if (is_closable_ && IsControlEnabled()) layout_.RequestClose();
                     return;
                 }
-                if (point) point->Release();
-            } catch (...) {
+                if (update == PointerUpdateKind_RightButtonReleased) {
+                    wuxcp::IFlyoutBase* menu = nullptr;
+                    if (SUCCEEDED(get_ContextFlyout(&menu)) && menu) {
+                        (void)args->put_Handled(1);
+                        (void)menu->ShowAt(static_cast<wux::IFrameworkElement*>(this));
+                        menu->Release();
+                        return;
+                    }
+                }
             }
         }
         ContentControlObjectBase<openxaml::TabViewItem>::InvokeIslandPointerEvent(
             kind, args);
     }
 
-private:
-    void SetSelectedVisual(bool selected) {
-        layout_.set_selected(selected);
-        // DirectComposition rasterizes each visual node into its own surface.
-        // Text on an otherwise transparent node cannot use ClearType, so give
-        // the synthetic header label the same opaque backing as its tab. This
-        // keeps the glyph run and its backing in one CPU stratum and matches
-        // WinUI's opaque tab-strip rendering contract.
-        label_.set_background_brush(openxaml::BrushValue::SolidColor(
-            selected ? openxaml::Color{0xff, 0x3a, 0x3a, 0x3a}
-                     : openxaml::Color{0xff, 0x24, 0x24, 0x24}));
-        close_label_.set_background_brush(openxaml::BrushValue::SolidColor(
-            selected ? openxaml::Color{0xff, 0x3a, 0x3a, 0x3a}
-                     : openxaml::Color{0xff, 0x24, 0x24, 0x24}));
+    void InvokeIslandTapEvent(IslandTapEventKind kind,
+                              wuxi::ITappedRoutedEventArgs* args) noexcept override {
+        try {
+            // Tap recognition already checks primary button, drag and release target.
+            if (kind == IslandTapEventKind::Tapped && args) {
+                wf::Point position{};
+                if (SUCCEEDED(args->GetPosition(
+                        static_cast<wux::IUIElement*>(this), &position))) {
+                    const auto close = close_label_.layout_slot();
+                    if (is_closable_ && position.X >= close.x && position.X < close.x + close.width &&
+                        position.Y >= close.y && position.Y < close.y + close.height) {
+                        (void)args->put_Handled(1);
+                        layout_.RequestClose();
+                        return;
+                    }
+                    layout_.RequestSelection();
+                }
+            }
+            ContentControlObjectBase<openxaml::TabViewItem>::InvokeIslandTapEvent(kind, args);
+        } catch (...) {
+            TraceRuntime("OpenXaml: tab activation failed\n");
+        }
     }
 
+private:
     IInspectable* header_ = nullptr;
     IInspectable* header_template_ = nullptr;
     IInspectable* icon_source_ = nullptr;
+    bool middle_pressed_ = false;
     boolean is_closable_ = 1;
     boolean is_selected_ = 0;
     openxaml::TextBlock label_;
-    OpaqueSyntheticTextBlock close_label_;
+    openxaml::TextBlock close_label_;
+    // Keep the actual header attached for editing and accessibility. Compact
+    // mode gives its presenter no paint or input area, without changing the
+    // application's own Visibility binding on the header.
+    class HeaderPresenter final : public ChildSourced<openxaml::ContentPresenter> {
+        std::vector<openxaml::Element*> RecordedChildren() const override {
+            return layout_slot().width > 0.0 ? Children() : std::vector<openxaml::Element*>{};
+        }
+        openxaml::Size ArrangeOverride(openxaml::Size size) override {
+            set_visual_clip(openxaml::VisualClip::Rectangle({0, 0, size.width, size.height}));
+            return ContentPresenter::ArrangeOverride(size);
+        }
+    } presenter_;
+    std::vector<openxaml::Element*> header_children_;
     openxaml::Border icon_;
     std::vector<openxaml::Element*> visual_children_;
 };
@@ -6228,33 +7019,39 @@ class SplitButtonObject final
 public:
     using PrimaryInterface = IMuxcSplitButton;
     SplitButtonObject() {
-        // Terminal requests two 31-DIP halves: a primary new-tab button and a
-        // dropdown. Preserve that visual separation even while this control
-        // remains template-less. The inset prevents the plus from running
-        // into the selected tab's title, which made "PowerShell+ v" look like
-        // one truncated label.
-        label_.set_text("+      v");
-        label_.set_font_size(14.0);
-        label_.set_foreground_brush(openxaml::BrushValue::SolidColor(
-            {0xff, 0xf2, 0xf2, 0xf2}));
-        const auto backing = openxaml::BrushValue::SolidColor(
-            {0xff, 0x2b, 0x2b, 0x2b});
-        label_.set_background_brush(backing);
-        label_.set_margin({8.0, 0.0, 0.0, 0.0});
-        label_.set_box_size({54.0, 24.0});
-        layout_.set_background_brush(backing);
-        layout_.set_min_width(62.0);
+        // WinUI's grid has two button columns with a one-DIP divider.
+        // Terminal overrides both column sizes to 31 DIPs.
+        strip_.set_orientation(openxaml::Orientation::Horizontal);
+        for (auto* glyph : {&add_, &dropdown_}) {
+            glyph->set_font_family("Segoe Fluent Icons, Segoe MDL2 Assets");
+            glyph->set_font_size(glyph == &add_ ? 12.0 : 10.0);
+            glyph->set_text(glyph == &add_ ? u8"\uE710" : u8"\uE70D");
+            glyph->set_foreground_brush(openxaml::BrushValue::Themed(
+                {255, 242, 242, 242}, {255, 26, 26, 26}));
+            glyph->set_horizontal_alignment(openxaml::HorizontalAlignment::Center);
+            glyph->set_vertical_alignment(openxaml::VerticalAlignment::Center);
+            const double inset = (31.0 - glyph->font_size()) / 2.0;
+            glyph->set_margin({inset, 0.0, inset, 0.0});
+        }
+        divider_.set_width(1.0);
+        divider_.set_height(20.0);
+        divider_.set_vertical_alignment(openxaml::VerticalAlignment::Center);
+        divider_.set_background_brush(openxaml::BrushValue::Themed(
+            {255, 60, 60, 60}, {255, 210, 210, 210}));
+        parts_ = {&add_, &divider_, &dropdown_};
+        strip_.supplemental = &parts_;
+        for (auto* part : parts_) (void)strip_.AttachVisualChild(*part);
+        layout_.set_min_width(63.0);
         layout_.set_min_height(24.0);
-        layout_.set_horizontal_content_alignment(
-            openxaml::HorizontalAlignment::Stretch);
-        layout_.set_vertical_content_alignment(
-            openxaml::VerticalAlignment::Stretch);
-        visual_children_.push_back(&label_);
+        layout_.set_horizontal_content_alignment(openxaml::HorizontalAlignment::Stretch);
+        layout_.set_vertical_content_alignment(openxaml::VerticalAlignment::Stretch);
+        visual_children_.push_back(&strip_);
         layout_.supplemental = &visual_children_;
-        (void)layout_.AttachVisualChild(label_);
+        (void)layout_.AttachVisualChild(strip_);
     }
     ~SplitButtonObject() override {
-        layout_.DetachVisualChild(label_);
+        for (auto* part : parts_) strip_.DetachVisualChild(*part);
+        layout_.DetachVisualChild(strip_);
         if (flyout_) flyout_->Release();
         if (command_) command_->Release();
         if (command_parameter_) command_parameter_->Release();
@@ -6327,7 +7124,7 @@ public:
                     static_cast<wux::IUIElement*>(this), &position))) return;
 
             // The right 31 DIPs are the split-button's dropdown half.
-            if (position.X >= 31.0f) {
+            if (position.X >= layout_.render_size().width - 31.0f) {
                 wuxcp::IFlyoutBase* flyout = nullptr;
                 if (flyout_ && SUCCEEDED(flyout_->QueryInterface(
                         ::openxaml::iid::Windows_UI_Xaml_Controls_Primitives_IFlyoutBase,
@@ -6370,7 +7167,10 @@ private:
     IInspectable* flyout_ = nullptr;
     IInspectable* command_ = nullptr;
     IInspectable* command_parameter_ = nullptr;
-    OpaqueSyntheticTextBlock label_;
+    AbiStackPanel strip_;
+    openxaml::TextBlock add_, dropdown_;
+    openxaml::Border divider_;
+    std::vector<openxaml::Element*> parts_;
     std::vector<openxaml::Element*> visual_children_;
     volatile LONGLONG next_click_token_ = 0;
     std::map<LONGLONG, MuxcSplitButtonClickHandlerAbi*> click_handlers_;
@@ -7191,6 +7991,9 @@ public:
     }
 
 private:
+    inline static constexpr GUID kThemeVectorIid = {
+        0x39c34a60, 0x4897, 0x58f8,
+        {0x90, 0x79, 0xf8, 0x94, 0xf3, 0xa3, 0x01, 0x4e}};
     inline static constexpr GUID kProfileVectorIid = {
         0x88dc7911, 0x10de, 0x5dac,
         {0x8c, 0xe8, 0x51, 0xe9, 0x25, 0x5e, 0xa1, 0x60}};
@@ -7204,7 +8007,7 @@ private:
     RuntimeObjectVectorAbi* ItemsVector() const {
         if (!items_source_) return nullptr;
         for (const GUID& iid : {kProfileVectorIid, kDefaultTerminalVectorIid,
-                                kEnumEntryVectorIid}) {
+                                kEnumEntryVectorIid, kThemeVectorIid}) {
             RuntimeObjectVectorAbi* vector = nullptr;
             if (SUCCEEDED(items_source_->QueryInterface(
                     iid, reinterpret_cast<void**>(&vector))) && vector)
@@ -7457,8 +8260,8 @@ public:
         thumb_.set_min_width(16.0);
         thumb_.set_min_height(16.0);
         thumb_.set_corner_radius({8.0, 8.0, 8.0, 8.0});
-        thumb_.set_background_brush(openxaml::BrushValue::SolidColor(
-            {0xff, 0xf2, 0xf2, 0xf2}));
+        thumb_.set_background_brush(openxaml::BrushValue::Themed(
+            {255, 242, 242, 242}, {255, 26, 26, 26}));
         if (AttachFallbackVisual(thumb_)) layout_.set_thumb(&thumb_);
     }
     ~ToggleSwitchObject() override {
@@ -7494,9 +8297,9 @@ public:
         if ((next != 0) == current) return S_OK;
         layout_.SetValue(ToggleSwitchIsOnProperty(), next != 0);
         layout_.set_is_on(next != 0);
-        layout_.set_background_brush(openxaml::BrushValue::SolidColor(
-            next ? openxaml::Color{0xff, 0x00, 0x78, 0xd4}
-                 : openxaml::Color{0xff, 0x55, 0x55, 0x55}));
+        layout_.set_background_brush(openxaml::BrushValue::Themed(
+            next ? openxaml::Color{255, 0, 120, 212} : openxaml::Color{255, 85, 85, 85},
+            next ? openxaml::Color{255, 0, 103, 192} : openxaml::Color{255, 184, 184, 184}));
 
         std::vector<wux::IRoutedEventHandler*> snapshot;
         snapshot.reserve(toggled_handlers_.size());
@@ -7606,29 +8409,33 @@ private:
     std::map<LONGLONG, wux::IRoutedEventHandler*> toggled_handlers_;
 };
 
-inline constexpr GUID IID_OpenXamlBooleanReference = {
-    0x3c00fd60, 0x2950, 0x5939,
-    {0xa2, 0x1a, 0x2d, 0x12, 0xc5, 0xa0, 0x1b, 0x8a}};
+inline const openxaml::DependencyProperty& ToggleCheckedProperty() {
+    static const auto* dp = openxaml::RegisterProperty(
+        "ToggleButton", "IsChecked", {false, false, false});
+    return *dp;
+}
 
-class CheckBoxObject final
+class CheckBoxObject
     : public ContentControlObjectBase<openxaml::CheckBox>,
       public abi::NotImpl_ICheckBox,
       public abi::NotImpl_IToggleButton,
       public abi::NotImpl_IButtonBase {
 public:
     using PrimaryInterface = wuxc::ICheckBox;
-    CheckBoxObject() {
+    explicit CheckBoxObject(bool indicator = true) {
+        if (!indicator) return;
         indicator_.set_min_width(18.0);
         indicator_.set_min_height(18.0);
         indicator_.set_border_thickness({1.0, 1.0, 1.0, 1.0});
         indicator_.set_border_brush(openxaml::BrushValue::SolidColor(
             {0xff, 0xc8, 0xc8, 0xc8}));
-        indicator_.set_background_brush(openxaml::BrushValue::SolidColor(
-            {0xff, 0x2d, 0x2d, 0x2d}));
+        indicator_.set_background_brush(openxaml::BrushValue::Themed(
+            {255, 45, 45, 45}, {255, 255, 255, 255}));
         if (AttachFallbackVisual(indicator_)) layout_.set_indicator(&indicator_);
     }
     ~CheckBoxObject() override {
         DetachFallbackVisual(indicator_);
+        ReleaseHandlers(click_handlers_);
         ReleaseHandlers(checked_handlers_);
         ReleaseHandlers(unchecked_handlers_);
         ReleaseHandlers(indeterminate_handlers_);
@@ -7678,6 +8485,7 @@ public:
         }
         if (next == checked_state_) return S_OK;
         checked_state_ = next;
+        layout_.SetValue(ToggleCheckedProperty(), next > 0);
         indicator_.set_background_brush(openxaml::BrushValue::SolidColor(
             next > 0 ? openxaml::Color{0xff, 0x00, 0x78, 0xd4}
                      : openxaml::Color{0xff, 0x2d, 0x2d, 0x2d}));
@@ -7693,12 +8501,14 @@ public:
             kind, args);
         if (kind != IslandTapEventKind::Tapped || !args) return;
         checked_state_ = checked_state_ > 0 ? 0 : 1;
+        layout_.SetValue(ToggleCheckedProperty(), checked_state_ > 0);
         indicator_.set_background_brush(openxaml::BrushValue::SolidColor(
             checked_state_ ? openxaml::Color{0xff, 0x00, 0x78, 0xd4}
                            : openxaml::Color{0xff, 0x2d, 0x2d, 0x2d}));
         indicator_.InvalidateRender(false);
         auto& handlers = checked_state_ ? checked_handlers_ : unchecked_handlers_;
         (void)InvokeHandlers(handlers);
+        (void)InvokeHandlers(click_handlers_);
         (void)args->put_Handled(1);
     }
     HRESULT STDMETHODCALLTYPE get_IsThreeState(boolean* value) override {
@@ -7727,10 +8537,10 @@ public:
 
     HRESULT STDMETHODCALLTYPE add_Click(wux::IRoutedEventHandler* handler,
                                         EventRegistrationToken* token) override {
-        return AddEvent(handler, token);
+        return AddTypedEvent(handler, token, click_handlers_);
     }
     HRESULT STDMETHODCALLTYPE remove_Click(EventRegistrationToken token) override {
-        return RemoveEvent(token);
+        return RemoveTypedEvent(token, click_handlers_);
     }
 
 private:
@@ -7757,12 +8567,30 @@ private:
         return result;
     }
 
+    std::map<LONGLONG, wux::IRoutedEventHandler*> click_handlers_;
     INT32 checked_state_ = 0;
     openxaml::Border indicator_;
     boolean is_three_state_ = 0;
     std::map<LONGLONG, wux::IRoutedEventHandler*> checked_handlers_;
     std::map<LONGLONG, wux::IRoutedEventHandler*> unchecked_handlers_;
     std::map<LONGLONG, wux::IRoutedEventHandler*> indeterminate_handlers_;
+};
+
+class ToggleButtonObject final : public CheckBoxObject {
+public:
+    using PrimaryInterface = wuxcp::IToggleButton;
+    ToggleButtonObject() : CheckBoxObject(false) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        if (IsEqualIID(iid, ::openxaml::iid::Windows_UI_Xaml_Controls_ICheckBox)) {
+            *object = nullptr;
+            return E_NOINTERFACE;
+        }
+        return CheckBoxObject::QueryInterface(iid, object);
+    }
+    const wchar_t* RuntimeClassName() const override {
+        return L"Windows.UI.Xaml.Controls.Primitives.ToggleButton";
+    }
 };
 
 struct NoAdditionalInterface {};
@@ -7776,6 +8604,22 @@ public:
     using PrimaryInterface = InterfaceType;
     openxaml::Element* Layout() override { return &layout_; }
 
+    ~ItemsControlObjectBase() override {
+        if (items_source_) items_source_->Release();
+    }
+    HRESULT STDMETHODCALLTYPE get_ItemsSource(IInspectable** value) override {
+        if (!value) return E_POINTER;
+        *value = items_source_;
+        if (*value) (*value)->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_ItemsSource(IInspectable* value) override {
+        if (value) value->AddRef();
+        if (items_source_) items_source_->Release();
+        items_source_ = value;
+        return S_OK;
+    }
+
 protected:
     HRESULT QueryItemsInterface(REFIID iid, void** object, const GUID& own_iid) {
         OPENXAML_QI_ARM(own_iid, InterfaceType)
@@ -7785,6 +8629,7 @@ protected:
         return QueryElementInterface(iid, object);
     }
     LayoutType layout_;
+    IInspectable* items_source_ = nullptr;
 };
 
 class ItemsControlObject final
@@ -7802,20 +8647,530 @@ public:
     OPENXAML_COM_BOILERPLATE()
 };
 
+using ObservableItems = ObservableVector<
+    __FIVector_1_IInspectable, __FIIterable_1_IInspectable,
+    __FIIterator_1_IInspectable, IInspectable, __FIVectorView_1_IInspectable,
+    __FIObservableVector_1_IInspectable, __FVectorChangedEventHandler_1_IInspectable>;
+
+// ABI prefixes from TerminalApp/FilteredCommand.idl and IPaletteItem.idl.
+// An IVector<FilteredCommand> is not an IVector<IInspectable>. Read only
+// GetAt and Size and retain the actual item for SelectionChanged.
+struct PaletteItem : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Type(INT32*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Name(HSTRING*) = 0;
+};
+struct FilteredCommand : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Item(PaletteItem**) = 0;
+};
+struct FilteredCommands : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE GetAt(UINT32, FilteredCommand**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Size(UINT32*) = 0;
+};
+inline constexpr GUID IID_FilteredCommands = {
+    0x4af87477,0xb3d7,0x50ed,{0xb5,0xfb,0xe2,0xf0,0x4e,0xb0,0xea,0x8a}};
+inline constexpr GUID IID_FilteredCommand = {
+    0x97781a1e,0x8d70,0x524e,{0xbb,0xe6,0xc6,0x6d,0xaf,0x3b,0xb3,0x35}};
+
+class ItemClickEventArgsObject final : public ComObject, public wuxc::IItemClickEventArgs {
+public:
+    explicit ItemClickEventArgsObject(IInspectable* item) : item_(item) { item_->AddRef(); }
+    ~ItemClickEventArgsObject() override { item_->Release(); }
+    const wchar_t* RuntimeClassName() const override {
+        return L"Windows.UI.Xaml.Controls.ItemClickEventArgs";
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_IItemClickEventArgs,
+                        wuxc::IItemClickEventArgs)
+        OPENXAML_QI_ARM(IID_IUnknown, wuxc::IItemClickEventArgs)
+        OPENXAML_QI_ARM(::openxaml::iid::IInspectable, wuxc::IItemClickEventArgs)
+        *object = nullptr;
+        return E_NOINTERFACE;
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE get_ClickedItem(IInspectable** value) override {
+        if (!value) return E_POINTER;
+        *value = item_;
+        item_->AddRef();
+        return S_OK;
+    }
+private:
+    IInspectable* item_;
+};
+
+// TerminalSettingsEditor/ActionsViewModel.idl. The vector IIDs include
+// their runtime class arguments. Keep the original COM items for ItemClick.
+inline constexpr GUID IID_CommandViewModels = {
+    0x358bf67d,0x640a,0x5ea8,{0x86,0x17,0xb4,0xc5,0x02,0x1c,0xf9,0x7a}};
+inline constexpr GUID IID_KeyChordViewModels = {
+    0x59842e77,0xe946,0x5590,{0x97,0xbe,0x68,0xe8,0x61,0xbe,0x25,0x77}};
+inline constexpr GUID IID_CommandViewModel = {
+    0x6e64aafb,0x82fa,0x5ac4,{0x95,0x8d,0x9c,0x07,0xd1,0x98,0xe0,0x77}};
+inline constexpr GUID IID_KeyChordViewModel = {
+    0xb5e03504,0x3bf3,0x5027,{0xbb,0x67,0xd6,0x8c,0x9d,0xba,0xb9,0x7c}};
+struct CommandViewModelAbi : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Name(HSTRING*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_Name(HSTRING) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ID(HSTRING*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsUserAction(boolean*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_KeyChordList(IInspectable**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ActionArgsVM(IInspectable**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_DisplayName(HSTRING*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_FirstKeyChordText(HSTRING*) = 0;
+};
+struct KeyChordViewModelAbi : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_KeyChordText(HSTRING*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ProposedKeys(IInspectable**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_ProposedKeys(IInspectable*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_AcceptChangesFlyout(IInspectable**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_AcceptChangesFlyout(IInspectable*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsInEditMode(boolean*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ToggleEditMode() = 0;
+    virtual HRESULT STDMETHODCALLTYPE AcceptChanges() = 0;
+    virtual HRESULT STDMETHODCALLTYPE CancelChanges() = 0;
+    virtual HRESULT STDMETHODCALLTYPE DeleteKeyChord() = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_CancelButtonName(HSTRING*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_AcceptButtonName(HSTRING*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_DeleteButtonName(HSTRING*) = 0;
+};
+
+inline constexpr GUID IID_KeyChordListener = {
+    0x385bd954,0x15d8,0x5aba,{0x98,0x1a,0x60,0xb6,0x8b,0xcf,0x66,0x6d}};
+struct KeyChordListenerAbi : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Keys(IInspectable**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_Keys(IInspectable*) = 0;
+};
+
+// EditAction's KeyChordTemplate contains a custom UserControl. Use its
+// generated PreviewKeyDown handler to capture the chord and let the view
+// model own serialization, conflict resolution and changes to the action map.
+class KeyChordRow final : public openxaml::Border {
+public:
+    explicit KeyChordRow(KeyChordViewModelAbi* model) : model_(model) {
+        model_->AddRef();
+        boolean editing{};
+        model_->get_IsInEditMode(&editing);
+        editing_ = editing;
+        if (!editing_) {
+            Label(text_, &KeyChordViewModelAbi::get_KeyChordText);
+            Label(remove_, &KeyChordViewModelAbi::get_DeleteButtonName);
+            return;
+        }
+        Label(cancel_, &KeyChordViewModelAbi::get_CancelButtonName);
+        Label(accept_, &KeyChordViewModelAbi::get_AcceptButtonName);
+        HSTRING type = nullptr;
+        CopyToHString(L"Microsoft.Terminal.Settings.Editor.KeyChordListener", &type);
+        IInspectable* control = nullptr;
+        HRESULT hr = ActivateXamlPage(type, &control);
+        WindowsDeleteString(type);
+        if (FAILED(hr) || !control) {
+            TraceRuntime("OpenXaml: KeyChordListener activation failed\n");
+            return;
+        }
+        IOpenXamlNative* native = nullptr;
+        if (SUCCEEDED(control->QueryInterface(IID_KeyChordListener,
+                                             reinterpret_cast<void**>(&listener_))) &&
+            SUCCEEDED(control->QueryInterface(IID_IOpenXamlNative,
+                                             reinterpret_cast<void**>(&native)))) {
+            auto* child = native->LayoutElement();
+            if (AttachVisualChild(*child)) editor_ = child;
+            native->Release();
+            IInspectable* proposed = nullptr;
+            if (SUCCEEDED(model_->get_ProposedKeys(&proposed)) && proposed) {
+                listener_->put_Keys(proposed);
+                proposed->Release();
+            }
+        }
+        control->Release();
+    }
+    ~KeyChordRow() override {
+        for (auto* child : Children()) {
+            auto* root = child == editor_ ? XamlFocusScope::VisualRoot(child) : nullptr;
+            if (root) PrepareXamlVisualSubtreeDetached(child, root);
+            DetachVisualChild(*child);
+            if (root) NotifyXamlVisualSubtreeDetached(child, root);
+        }
+        if (listener_) listener_->Release();
+        model_->Release();
+    }
+    std::vector<openxaml::Element*> Children() const override {
+        if (!editing_) return {&text_, &remove_};
+        if (!editor_) return {&cancel_, &accept_};
+        return {editor_, &cancel_, &accept_};
+    }
+    void FocusEditor() {
+        if (editor_) {
+            for (auto* child : editor_->Children())
+                if (RequestXamlFocus(child, wux::FocusState_Programmatic)) break;
+        }
+    }
+    // The view model can synchronously ask the list to rebuild. No member
+    // of this row may be read after invoking an action on the model.
+    void Activate(double x, wux::IFrameworkElement* target) {
+        auto* model = model_;
+        model->AddRef();
+        if (!editing_) {
+            if (x >= field_width_) ConfirmDelete(target);
+            else model->ToggleEditMode();
+        } else if (x < field_width_) {
+            FocusEditor();
+        } else if (x < field_width_ + button_width) {
+            model->CancelChanges();
+        } else {
+            IInspectable* chord = nullptr;
+            if (listener_ && SUCCEEDED(listener_->get_Keys(&chord)) && chord) {
+                HRESULT hr = model->put_ProposedKeys(chord);
+                chord->Release();
+                if (SUCCEEDED(hr)) hr = model->AcceptChanges();
+                if (FAILED(hr)) TraceRuntime("OpenXaml: accepting key chord failed\n");
+                IInspectable* conflict = nullptr;
+                if (SUCCEEDED(model->get_AcceptChangesFlyout(&conflict)) && conflict) {
+                    wuxcp::IFlyoutBase* flyout = nullptr;
+                    if (SUCCEEDED(conflict->QueryInterface(
+                            ::openxaml::iid::Windows_UI_Xaml_Controls_Primitives_IFlyoutBase,
+                            reinterpret_cast<void**>(&flyout)))) {
+                        flyout->ShowAt(target);
+                        flyout->Release();
+                    }
+                    conflict->Release();
+                }
+            }
+        }
+        model->Release();
+    }
+    bool ModeChanged() const {
+        boolean editing{};
+        return SUCCEEDED(model_->get_IsInEditMode(&editing)) && !!editing != editing_;
+    }
+protected:
+    openxaml::Size MeasureOverride(openxaml::Size available) override {
+        for (auto* child : Children()) child->Measure(available);
+        return {std::min(440.0, available.width), 36};
+    }
+    openxaml::Size ArrangeOverride(openxaml::Size size) override {
+        field_width_ = std::max(0.0, std::min(440.0, size.width) -
+                                     button_width * (editing_ ? 2 : 1));
+        double left = 0;
+        for (auto* child : Children()) {
+            double width = (child == editor_ || child == &text_) ? field_width_ : button_width;
+            child->Arrange({left + 3, 2, std::max(0.0, width - 6), 32});
+            left += width;
+        }
+        return size;
+    }
+private:
+    void ConfirmDelete(wux::IFrameworkElement* target) {
+        DialogOptions options;
+        options.dark = !light_theme();
+        options.title = LocalizedXamlString("Actions_DeleteConfirmationMessage.Text");
+        options.buttons[1] = LocalizedXamlString("Actions_DeleteConfirmationButton.Content");
+        HSTRING cancel = nullptr;
+        model_->get_CancelButtonName(&cancel);
+        options.buttons[0] = WindowsGetStringRawBuffer(cancel, nullptr);
+        WindowsDeleteString(cancel);
+        if (options.title.empty() || options.buttons[0].empty() || options.buttons[1].empty()) {
+            TraceRuntime("OpenXaml: missing key binding confirmation resources\n");
+            return;
+        }
+        // Model and list both outlive the asynchronous confirmation, even
+        // if closing it causes the current row to be recycled immediately.
+        wux::IUIElement* list = nullptr;
+        if (FAILED(target->QueryInterface(::openxaml::iid::Windows_UI_Xaml_IUIElement,
+                                        reinterpret_cast<void**>(&list)))) return;
+        auto* model = model_;
+        model->AddRef();
+        if (!ShowDialogWindow(GetActiveWindow(), std::move(options), [model, list](int result, bool) {
+                if (result == 1) {
+                    model->DeleteKeyChord();
+                    list->UpdateLayout();
+                }
+                list->Release();
+                model->Release();
+            })) {
+            list->Release();
+            model->Release();
+        }
+    }
+
+    using LabelGetter = HRESULT (STDMETHODCALLTYPE KeyChordViewModelAbi::*)(HSTRING*);
+    void Label(openxaml::TextBlock& label, LabelGetter get) {
+        HSTRING value = nullptr;
+        (model_->*get)(&value);
+        label.set_text(Utf8FromHString(value));
+        WindowsDeleteString(value);
+        label.set_font_size(14);
+        label.set_vertical_alignment(openxaml::VerticalAlignment::Center);
+        label.set_horizontal_alignment(openxaml::HorizontalAlignment::Center);
+        label.set_foreground_brush(openxaml::BrushValue::Themed(
+            {255, 242, 242, 242}, {255, 26, 26, 26}));
+        AttachVisualChild(label);
+    }
+    KeyChordViewModelAbi* model_;
+    KeyChordListenerAbi* listener_ = nullptr;
+    openxaml::Element* editor_ = nullptr;
+    mutable openxaml::TextBlock text_, accept_, cancel_, remove_;
+    static constexpr double button_width = 88;
+    bool editing_ = false;
+    double field_width_ = 0;
+};
+
+class HostedListView final : public openxaml::ListView {
+public:
+    openxaml::Element* footer = nullptr;
+    std::vector<openxaml::Element*> Children() const override {
+        auto children = ListView::Children();
+        if (footer) children.push_back(footer);
+        return children;
+    }
+    openxaml::Size MeasureOverride(openxaml::Size available) override {
+        // An outer ScrollViewer owns scrolling when it measures the list
+        // with infinite height. Its whole content must be realized.
+        if (!std::isfinite(available.height))
+            SetViewport(0, item_count() * item_extent());
+        auto size = ListView::MeasureOverride(available);
+        if (footer) {
+            footer->Measure(available);
+            size.width = std::max(size.width, footer->desired_size().width);
+            size.height += footer->desired_size().height;
+        }
+        return size;
+    }
+    openxaml::Size ArrangeOverride(openxaml::Size size) override {
+        ListView::ArrangeOverride(size);
+        if (footer) footer->Arrange({0, item_count() * item_extent(),
+                                     size.width, footer->desired_size().height});
+        return size;
+    }
+};
+
 class ListViewObject final
-    : public ItemsControlObjectBase<openxaml::ListView, wuxc::IListView,
+    : public ItemsControlObjectBase<HostedListView, wuxc::IListView,
                                     abi::NotImpl_IListView>,
-      public abi::NotImpl_IListViewBase {
+      public abi::NotImpl_IListViewBase,
+      public abi::NotImpl_IListViewBase2,
+      public abi::NotImpl_IListViewBase4,
+      public abi::NotImpl_ISelector {
 public:
     const wchar_t* RuntimeClassName() const override { return L"Windows.UI.Xaml.Controls.ListView"; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
         if (!object) return E_POINTER;
         OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_IListViewBase,
                         wuxc::IListViewBase)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_IListViewBase2,
+                        wuxc::IListViewBase2)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_IListViewBase4,
+                        wuxc::IListViewBase4)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_Primitives_ISelector,
+                        wuxcp::ISelector)
         return QueryItemsInterface(iid, object,
             ::openxaml::iid::Windows_UI_Xaml_Controls_IListView);
     }
     OPENXAML_COM_BOILERPLATE()
+
+    ListViewObject()
+        : items_({::openxaml::iid::PIID_FIVector_1_IInspectable,
+                  ::openxaml::iid::PIID_FIIterable_1_IInspectable,
+                  ::openxaml::iid::PIID_FIIterator_1_IInspectable},
+                 ::openxaml::iid::PIID_FIObservableVector_1_IInspectable,
+                 L"Windows.UI.Xaml.Controls.ItemCollection", this) {
+        layout_.set_item_extent(36);
+        layout_.set_cache_length(0);
+        layout_.set_background_brush(openxaml::BrushValue::Themed(
+            {255, 39, 39, 39}, {255, 250, 250, 250}));
+    }
+    HRESULT STDMETHODCALLTYPE get_Footer(IInspectable** value) override {
+        if (!value) return E_POINTER;
+        *value = footer_;
+        if (footer_) footer_->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_Footer(IInspectable* value) override {
+        if (value == footer_) return S_OK;
+        IOpenXamlNative* native = nullptr;
+        if (value && FAILED(value->QueryInterface(IID_IOpenXamlNative,
+                reinterpret_cast<void**>(&native)))) return E_INVALIDARG;
+        auto* next = native ? native->LayoutElement() : nullptr;
+        if (native) native->Release();
+        if (next && !layout_.AttachVisualChild(*next)) return E_INVALIDARG;
+        if (value) value->AddRef();
+        if (layout_.footer) layout_.DetachVisualChild(*layout_.footer);
+        layout_.footer = next;
+        if (footer_) footer_->Release();
+        footer_ = value;
+        layout_.NotifyVisualStructureChanged();
+        return S_OK;
+    }
+    ~ListViewObject() override {
+        if (layout_.footer) layout_.DetachVisualChild(*layout_.footer);
+        layout_.footer = nullptr;
+        if (footer_) footer_->Release();
+        for (auto& pair : clicks_) pair.second->Release();
+        if (source_) source_->Release();
+        if (selected_item_) selected_item_->Release();
+        for (auto& pair : selection_changed_) pair.second->Release();
+    }
+    HRESULT STDMETHODCALLTYPE get_Items(__FIObservableVector_1_IInspectable** value) override {
+        if (!value) return E_POINTER;
+        Refresh();
+        *value = static_cast<__FIObservableVector_1_IInspectable*>(&items_);
+        (*value)->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Focus(wux::FocusState state, boolean* focused) override {
+        if (!focused) return E_POINTER;
+        *focused = RequestXamlFocus(*this, state);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_ItemsSource(IInspectable** value) override {
+        if (!value) return E_POINTER;
+        *value = source_;
+        if (source_) source_->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_ItemsSource(IInspectable* value) override {
+        if (value) value->AddRef();
+        if (source_) source_->Release();
+        source_ = value;
+        Refresh();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_SelectedIndex(INT32* value) override {
+        if (!value) return E_POINTER;
+        *value = selected_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_SelectedItem(IInspectable** value) override {
+        if (!value) return E_POINTER;
+        *value = selected_item_;
+        if (*value) (*value)->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_SelectedIndex(INT32 value) override {
+        if (value < -1) return E_INVALIDARG;
+        Refresh();
+        if (value >= static_cast<INT32>(items_.Count())) value = -1;
+        auto* next = value < 0 ? nullptr : items_.Projected()[value];
+        if (value == selected_ && next == selected_item_) return S_OK;
+        auto* args = new (std::nothrow) SelectionChangedEventArgsObject(selected_item_, next);
+        if (!args) return E_OUTOFMEMORY;
+        if (next) next->AddRef();
+        if (selected_item_) selected_item_->Release();
+        selected_item_ = next;
+        const INT32 previous = selected_;
+        selected_ = value;
+        if (value >= 0) layout_.Select(value);
+        else layout_.ClearSelection();
+        StyleRow(previous);
+        StyleRow(value);
+        layout_.SetValue(SelectorSelectedIndexProperty(), value);
+        auto snapshot = selection_changed_;
+        for (auto& pair : snapshot) pair.second->AddRef();
+        for (auto& pair : snapshot) {
+            (void)pair.second->Invoke(static_cast<wuxc::IListView*>(this), args);
+            pair.second->Release();
+        }
+        args->Release();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UpdateLayout() override {
+        // The editor requests realization immediately after inserting a key chord.
+        Refresh();
+        if (items_.Count()) {
+            auto* row = dynamic_cast<KeyChordRow*>(layout_.ContainerFromIndex(items_.Count() - 1));
+            if (row) row->FocusEditor();
+        }
+        layout_.InvalidateRender(true);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE ScrollIntoView(IInspectable* item) override {
+        if (!item) return S_OK;
+        Refresh();
+        UINT32 index{};
+        boolean found{};
+        if (SUCCEEDED(items_.IndexOf(item, &index, &found)) && found) {
+            const double height = layout_.render_size().height;
+            const double top = index * layout_.item_extent();
+            if (height > 0) {
+                if (top < offset_) offset_ = top;
+                else if (top + layout_.item_extent() > offset_ + height)
+                    offset_ = top + layout_.item_extent() - height;
+                layout_.SetViewport(offset_, height);
+                layout_.InvalidateRender(true);
+            }
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE add_SelectionChanged(wuxc::ISelectionChangedEventHandler* handler,
+                                                  EventRegistrationToken* token) override {
+        return AddTypedEvent(handler, token, selection_changed_);
+    }
+    HRESULT STDMETHODCALLTYPE remove_SelectionChanged(EventRegistrationToken token) override {
+        return RemoveTypedEvent(token, selection_changed_);
+    }
+
+#define OPENXAML_LIST_EVENT(name, type)                                      \
+    HRESULT STDMETHODCALLTYPE add_##name(type* h, EventRegistrationToken* t) override { \
+        return AddEvent(h, t);                                               \
+    }                                                                         \
+    HRESULT STDMETHODCALLTYPE remove_##name(EventRegistrationToken t) override { \
+        return RemoveEvent(t);                                               \
+    }
+    OPENXAML_LIST_EVENT(ChoosingItemContainer,
+        __FITypedEventHandler_2_Windows__CUI__CXaml__CControls__CListViewBase_Windows__CUI__CXaml__CControls__CChoosingItemContainerEventArgs)
+    OPENXAML_LIST_EVENT(ContainerContentChanging,
+        __FITypedEventHandler_2_Windows__CUI__CXaml__CControls__CListViewBase_Windows__CUI__CXaml__CControls__CContainerContentChangingEventArgs)
+#undef OPENXAML_LIST_EVENT
+    HRESULT STDMETHODCALLTYPE add_ItemClick(wuxc::IItemClickEventHandler* handler,
+                                            EventRegistrationToken* token) override {
+        return AddTypedEvent(handler, token, clicks_);
+    }
+    HRESULT STDMETHODCALLTYPE remove_ItemClick(EventRegistrationToken token) override {
+        return RemoveTypedEvent(token, clicks_);
+    }
+    HRESULT STDMETHODCALLTYPE get_IsItemClickEnabled(boolean* value) override {
+        if (!value) return E_POINTER;
+        *value = click_enabled_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_IsItemClickEnabled(boolean value) override {
+        click_enabled_ = value;
+        return S_OK;
+    }
+    void InvokeIslandTapEvent(IslandTapEventKind kind,
+                              wuxi::ITappedRoutedEventArgs* args) noexcept override {
+        XamlElement::InvokeIslandTapEvent(kind, args);
+        try {
+            wf::Point position{};
+            boolean handled{};
+            if (!args || kind != IslandTapEventKind::Tapped || !IsControlEnabled() ||
+                FAILED(args->get_Handled(&handled)) || handled ||
+                FAILED(args->GetPosition(static_cast<wux::IUIElement*>(this), &position)) ||
+                position.Y < 0 || position.Y >= layout_.render_size().height) return;
+            const auto index = static_cast<INT32>((position.Y + offset_) / layout_.item_extent());
+            if (index >= static_cast<INT32>(items_.Count())) return;
+            if (auto* row = dynamic_cast<KeyChordRow*>(layout_.ContainerFromIndex(index))) {
+                row->Activate(position.X, static_cast<wux::IFrameworkElement*>(this));
+                Refresh();
+                if (auto* current = dynamic_cast<KeyChordRow*>(layout_.ContainerFromIndex(index)))
+                    current->FocusEditor();
+                (void)args->put_Handled(1);
+                return;
+            }
+            if (layout_.selection_mode() != openxaml::SelectionMode::None)
+                (void)put_SelectedIndex(index);
+            if (!click_enabled_ || index >= static_cast<INT32>(items_.Count())) return;
+            auto snapshot = clicks_;
+            auto* clicked = new (std::nothrow) ItemClickEventArgsObject(items_.Projected()[index]);
+            if (!clicked) return;
+            for (auto& pair : snapshot) pair.second->AddRef();
+            for (auto& pair : snapshot) {
+                (void)pair.second->Invoke(static_cast<wuxc::IListView*>(this), clicked);
+                pair.second->Release();
+            }
+            clicked->Release();
+            (void)args->put_Handled(1);
+        } catch (...) { TraceRuntime("OpenXaml: list activation failed\n"); }
+    }
 
     HRESULT STDMETHODCALLTYPE get_SelectionMode(wuxc::ListViewSelectionMode* value) override {
         if (!value) return E_POINTER;
@@ -7841,6 +9196,139 @@ public:
         }
         return S_OK;
     }
+private:
+    IInspectable* footer_ = nullptr;
+    static std::string Label(IInspectable* item) {
+        HSTRING name = nullptr;
+        CommandViewModelAbi* action = nullptr;
+        KeyChordViewModelAbi* binding = nullptr;
+        if (SUCCEEDED(item->QueryInterface(IID_CommandViewModel, reinterpret_cast<void**>(&action)))) {
+            HSTRING keys = nullptr;
+            (void)action->get_DisplayName(&name);
+            (void)action->get_FirstKeyChordText(&keys);
+            auto text = Utf8FromHString(name);
+            if (WindowsGetStringLen(keys)) text += "   " + Utf8FromHString(keys);
+            WindowsDeleteString(keys);
+            WindowsDeleteString(name);
+            action->Release();
+            return text;
+        }
+        if (SUCCEEDED(item->QueryInterface(IID_KeyChordViewModel, reinterpret_cast<void**>(&binding)))) {
+            (void)binding->get_KeyChordText(&name);
+            binding->Release();
+            auto text = Utf8FromHString(name);
+            WindowsDeleteString(name);
+            return text;
+        }
+        FilteredCommand* command = nullptr;
+        if (SUCCEEDED(item->QueryInterface(IID_FilteredCommand, reinterpret_cast<void**>(&command)))) {
+            PaletteItem* data = nullptr;
+            if (SUCCEEDED(command->get_Item(&data)) && data) {
+                (void)data->get_Name(&name);
+                data->Release();
+            }
+            command->Release();
+        } else {
+            wf::IPropertyValue* boxed = nullptr;
+            if (SUCCEEDED(item->QueryInterface(::openxaml::iid::Windows_Foundation_IPropertyValue,
+                                                reinterpret_cast<void**>(&boxed)))) {
+                (void)boxed->GetString(&name);
+                boxed->Release();
+            }
+        }
+        auto label = Utf8FromHString(name);
+        WindowsDeleteString(name);
+        return label;
+    }
+    openxaml::BrushValue RowBrush(INT32 index) const {
+        return openxaml::BrushValue::Themed(
+            index == selected_ ? openxaml::Color{255, 68, 68, 68} : openxaml::Color{255, 39, 39, 39},
+            index == selected_ ? openxaml::Color{255, 225, 225, 225} : openxaml::Color{255, 250, 250, 250});
+    }
+    void StyleRow(INT32 index) {
+        if (index >= 0) {
+            if (auto* row = layout_.ContainerFromIndex(index))
+                row->set_background_brush(RowBrush(index));
+        }
+    }
+    void Refresh() {
+        if (!source_) return;
+        bool rebuild = false;
+        FilteredCommands* commands = nullptr;
+        RuntimeObjectVectorAbi* settings = nullptr;
+        __FIVector_1_IInspectable* vector = nullptr;
+        UINT32 count = 0;
+        if (SUCCEEDED(source_->QueryInterface(IID_FilteredCommands, reinterpret_cast<void**>(&commands))))
+            commands->get_Size(&count);
+        else if (SUCCEEDED(source_->QueryInterface(IID_CommandViewModels, reinterpret_cast<void**>(&settings))) ||
+                 SUCCEEDED(source_->QueryInterface(IID_KeyChordViewModels, reinterpret_cast<void**>(&settings))))
+            settings->get_Size(&count);
+        else if (SUCCEEDED(source_->QueryInterface(::openxaml::iid::PIID_FIVector_1_IInspectable,
+                                                   reinterpret_cast<void**>(&vector))))
+            vector->get_Size(&count);
+        else {
+            TraceRuntime("OpenXaml: unrecognized ListView source\n");
+            return;
+        }
+        std::vector<IInspectable*> current;
+        current.reserve(count);
+        for (UINT32 i = 0; i < count; ++i) {
+            IInspectable* item = nullptr;
+            if (commands) {
+                FilteredCommand* command = nullptr;
+                if (SUCCEEDED(commands->GetAt(i, &command))) item = command;
+            } else if (settings) settings->GetAt(i, &item);
+            else vector->GetAt(i, &item);
+            if (item) current.push_back(item);
+        }
+        const bool editor_items = settings != nullptr;
+        if (commands) commands->Release();
+        if (settings) settings->Release();
+        if (vector) vector->Release();
+        if (editor_items && current == items_.Projected()) {
+            for (size_t i = 0; i < current.size(); ++i) {
+                auto* row = dynamic_cast<KeyChordRow*>(layout_.ContainerFromIndex(i));
+                if (row && row->ModeChanged()) { rebuild = true; break; }
+            }
+        }
+        if (rebuild || current != items_.Projected()) {
+            layout_.SetItems(0, {});
+            items_.Clear();
+            for (auto* item : current) items_.Append(item);
+            offset_ = 0;
+            layout_.SetViewport(0, 0);
+            layout_.SetItems(items_.Count(), [this](size_t i) -> std::unique_ptr<openxaml::Element> {
+                KeyChordViewModelAbi* binding = nullptr;
+                if (SUCCEEDED(items_.Projected()[i]->QueryInterface(
+                        IID_KeyChordViewModel, reinterpret_cast<void**>(&binding)))) {
+                    auto row = std::make_unique<KeyChordRow>(binding);
+                    binding->Release();
+                    return row;
+                }
+                auto row = std::make_unique<openxaml::Border>();
+                row->set_padding({16, 8, 8, 5});
+                row->set_background_brush(RowBrush(static_cast<INT32>(i)));
+                auto text = std::make_unique<openxaml::TextBlock>();
+                text->set_font_size(15);
+                text->set_horizontal_alignment(openxaml::HorizontalAlignment::Left);
+                text->set_foreground_brush(openxaml::BrushValue::Themed(
+                    {255, 245, 245, 245}, {255, 26, 26, 26}));
+                text->set_text(Label(items_.Projected()[i]));
+                row->SetChild(std::move(text));
+                return row;
+            });
+            layout_.NotifyVisualStructureChanged();
+        }
+        for (auto* item : current) item->Release();
+    }
+    ObservableItems items_;
+    boolean click_enabled_ = false;
+    std::map<LONGLONG, wuxc::IItemClickEventHandler*> clicks_;
+    std::map<LONGLONG, wuxc::ISelectionChangedEventHandler*> selection_changed_;
+    IInspectable* source_ = nullptr;
+    IInspectable* selected_item_ = nullptr;
+    INT32 selected_ = -1;
+    double offset_ = 0;
 };
 
 class PopupObject final : public XamlElement, public abi::NotImpl_IPopup {
@@ -8075,10 +9563,16 @@ public:
             position.y = owner_bounds.top + 32;
         }
 
-        const UINT selected = TrackPopupMenuEx(
-            menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
-            position.x, position.y + 2, owner, nullptr);
-        DestroyMenu(menu);
+        wux::ElementTheme theme = wux::ElementTheme_Default;
+        wux::IFrameworkElement2* themed = nullptr;
+        if (target && SUCCEEDED(target->QueryInterface(
+                ::openxaml::iid::Windows_UI_Xaml_IFrameworkElement2,
+                reinterpret_cast<void**>(&themed)))) {
+            themed->get_RequestedTheme(&theme);
+            themed->Release();
+        }
+        const UINT selected = TrackFlyoutMenu(owner, menu, position,
+                                              theme != wux::ElementTheme_Light);
 
         open_ = false;
         InvokeClosingHandlers();
@@ -9417,16 +10911,21 @@ private:
         L"Windows.UI.Xaml.Controls.MenuFlyoutSubItem.Items", this};
 };
 
-class ButtonObject final : public ContentControlObjectBase<openxaml::Button>,
+class ButtonObject : public ContentControlObjectBase<openxaml::Button>,
                            public abi::NotImpl_IButton,
                            public abi::NotImpl_IButtonWithFlyout,
-                           public abi::NotImpl_IButtonBase {
+                           public abi::NotImpl_IButtonBase,
+                           public MenuFlyoutObject::IMenuFlyoutItemInvoke {
 public:
     using PrimaryInterface = wuxc::IButton;
-    ~ButtonObject() override { if (flyout_) flyout_->Release(); }
+    ~ButtonObject() override {
+        if (flyout_) flyout_->Release();
+        for (auto& pair : clicks_) pair.second->Release();
+    }
     const wchar_t* RuntimeClassName() const override { return L"Windows.UI.Xaml.Controls.Button"; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
         if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(MenuFlyoutObject::IID_IMenuFlyoutItemInvoke, MenuFlyoutObject::IMenuFlyoutItemInvoke)
         OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_IButton, wuxc::IButton)
         OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_IButtonWithFlyout,
                         wuxc::IButtonWithFlyout)
@@ -9438,10 +10937,35 @@ public:
 
     HRESULT STDMETHODCALLTYPE add_Click(wux::IRoutedEventHandler* handler,
                                         EventRegistrationToken* token) override {
-        return AddEvent(handler, token);
+        return AddTypedEvent(handler, token, clicks_);
     }
     HRESULT STDMETHODCALLTYPE remove_Click(EventRegistrationToken token) override {
-        return RemoveEvent(token);
+        return RemoveTypedEvent(token, clicks_);
+    }
+    void InvokeIslandTapEvent(IslandTapEventKind kind,
+                              wuxi::ITappedRoutedEventArgs* args) noexcept override {
+        ContentControlObjectBase<openxaml::Button>::InvokeIslandTapEvent(kind, args);
+        boolean handled = 0;
+        if (kind != IslandTapEventKind::Tapped || !args || !IsControlEnabled() ||
+            FAILED(args->get_Handled(&handled)) || handled) return;
+        // A two-way TextBox binding commits on LostFocus. Route focus to
+        // the button before its Click handlers read or save the view model.
+        (void)RequestXamlFocus(*this, wux::FocusState_Pointer);
+        if (SUCCEEDED(InvokeClick())) args->put_Handled(1);
+    }
+    HRESULT STDMETHODCALLTYPE InvokeClick() override {
+        if (!IsControlEnabled()) return S_FALSE;
+        try {
+            auto snapshot = clicks_;
+            for (auto& pair : snapshot) pair.second->AddRef();
+            for (auto& pair : snapshot) {
+                if (FAILED(pair.second->Invoke(static_cast<wuxc::IButton*>(this), nullptr)))
+                    TraceRuntime("OpenXaml: Button.Click failed\n");
+                pair.second->Release();
+            }
+            if (flyout_) flyout_->ShowAt(static_cast<wux::IFrameworkElement*>(this));
+            return S_OK;
+        } catch (...) { return E_FAIL; }
     }
     HRESULT STDMETHODCALLTYPE get_Flyout(wuxcp::IFlyoutBase** value) override {
         if (!value) return E_POINTER;
@@ -9457,7 +10981,183 @@ public:
     }
 
 private:
+    std::map<LONGLONG, wux::IRoutedEventHandler*> clicks_;
     wuxcp::IFlyoutBase* flyout_ = nullptr;
+};
+
+class HyperlinkButtonObject final : public ButtonObject, public wuxc::IHyperlinkButton {
+public:
+    using PrimaryInterface = wuxc::IHyperlinkButton;
+    ~HyperlinkButtonObject() override { if (uri_) uri_->Release(); }
+    const wchar_t* RuntimeClassName() const override {
+        return L"Windows.UI.Xaml.Controls.HyperlinkButton";
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_IHyperlinkButton,
+                        wuxc::IHyperlinkButton)
+        return ButtonObject::QueryInterface(iid, object);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE get_NavigateUri(wf::IUriRuntimeClass** value) override {
+        if (!value) return E_POINTER;
+        *value = uri_;
+        if (uri_) uri_->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_NavigateUri(wf::IUriRuntimeClass* value) override {
+        if (value) value->AddRef();
+        if (uri_) uri_->Release();
+        uri_ = value;
+        return S_OK;
+    }
+private:
+    wf::IUriRuntimeClass* uri_ = nullptr;
+};
+
+class FlyoutObject final : public MenuFlyoutObject, public abi::NotImpl_IFlyout {
+public:
+    using PrimaryInterface = wuxc::IFlyout;
+    ~FlyoutObject() override { if (content_) content_->Release(); }
+    const wchar_t* RuntimeClassName() const override { return L"Windows.UI.Xaml.Controls.Flyout"; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_IFlyout, wuxc::IFlyout)
+        return MenuFlyoutObject::QueryInterface(iid, object);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE get_Content(wux::IUIElement** value) override {
+        if (!value) return E_POINTER;
+        *value = content_;
+        if (content_) content_->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_Content(wux::IUIElement* value) override {
+        if (value) value->AddRef();
+        if (content_) content_->Release();
+        content_ = value;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE ShowAt(wux::IFrameworkElement* target) override {
+        if (dialog_) return S_FALSE;
+        if (!content_) return MenuFlyoutObject::ShowAt(target);
+
+        // A confirmation flyout has a text stack and a single action. Retain
+        // the actual Button so its Click handler owns the model mutation.
+        wuxc::IPanel* panel = nullptr;
+        HRESULT hr = content_->QueryInterface(::openxaml::iid::Windows_UI_Xaml_Controls_IPanel,
+                                               reinterpret_cast<void**>(&panel));
+        if (FAILED(hr)) return hr;
+        __FIVector_1_Windows__CUI__CXaml__CUIElement* children = nullptr;
+        hr = panel->get_Children(&children);
+        panel->Release();
+        if (FAILED(hr)) return hr;
+        DialogOptions options;
+        UINT32 count = 0;
+        children->get_Size(&count);
+        IMenuFlyoutItemInvoke* command = nullptr;
+        for (UINT32 i = 0; i < count; ++i) {
+            wux::IUIElement* child = nullptr;
+            if (FAILED(children->GetAt(i, &child))) continue;
+            openxaml::Element* element = nullptr;
+            if (SUCCEEDED(CollectionTraits<wux::IUIElement>::Project(child, &element))) {
+                if (!command && SUCCEEDED(child->QueryInterface(IID_IMenuFlyoutItemInvoke,
+                                              reinterpret_cast<void**>(&command))))
+                    CollectText(element, options.buttons[1]);
+                else
+                    CollectText(element, options.title.empty() ? options.title : options.body);
+            }
+            child->Release();
+        }
+        children->Release();
+        if (!command || options.buttons[1].empty()) {
+            if (command) command->Release();
+            return E_NOTIMPL;
+        }
+        IOpenXamlNative* native = nullptr;
+        if (target && SUCCEEDED(target->QueryInterface(IID_IOpenXamlNative,
+                                                reinterpret_cast<void**>(&native)))) {
+            options.dark = !native->LayoutElement()->light_theme();
+            native->Release();
+        }
+        options.buttons[0] = L"Cancel";
+        AddRef();
+        dialog_ = ShowDialogWindow(GetActiveWindow(), std::move(options),
+            [this, command](int result, bool) {
+                dialog_ = nullptr;
+                if (result == 1) command->InvokeClick();
+                command->Release();
+                Release();
+            });
+        if (dialog_) return S_OK;
+        command->Release();
+        Release();
+        return E_FAIL;
+    }
+    HRESULT STDMETHODCALLTYPE Hide() override {
+        if (dialog_) SendMessageW(dialog_, WM_CLOSE, 0, 0);
+        return S_OK;
+    }
+private:
+    HWND dialog_ = nullptr;
+    wux::IUIElement* content_ = nullptr;
+};
+
+// WinUI 2.8.4 IColorPicker, in WinMD slot order.
+struct IMuxcColorPicker : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Color(ABI::Windows::UI::Color*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_Color(ABI::Windows::UI::Color) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_PreviousColor(IInspectable**) { return E_NOTIMPL; }
+    virtual HRESULT STDMETHODCALLTYPE put_PreviousColor(IInspectable*) { return E_NOTIMPL; }
+#define OPENXAML_PICKER_PROPERTY(type, name) \
+    virtual HRESULT STDMETHODCALLTYPE get_##name(type*) { return E_NOTIMPL; } \
+    virtual HRESULT STDMETHODCALLTYPE put_##name(type) { return E_NOTIMPL; }
+    OPENXAML_PICKER_PROPERTY(boolean, IsAlphaEnabled)
+    OPENXAML_PICKER_PROPERTY(boolean, IsColorSpectrumVisible)
+    OPENXAML_PICKER_PROPERTY(boolean, IsColorPreviewVisible)
+    OPENXAML_PICKER_PROPERTY(boolean, IsColorSliderVisible)
+    OPENXAML_PICKER_PROPERTY(boolean, IsAlphaSliderVisible)
+    OPENXAML_PICKER_PROPERTY(boolean, IsMoreButtonVisible)
+    OPENXAML_PICKER_PROPERTY(boolean, IsColorChannelTextInputVisible)
+    OPENXAML_PICKER_PROPERTY(boolean, IsAlphaTextInputVisible)
+    OPENXAML_PICKER_PROPERTY(boolean, IsHexInputVisible)
+    OPENXAML_PICKER_PROPERTY(INT32, MinHue)
+    OPENXAML_PICKER_PROPERTY(INT32, MaxHue)
+    OPENXAML_PICKER_PROPERTY(INT32, MinSaturation)
+    OPENXAML_PICKER_PROPERTY(INT32, MaxSaturation)
+    OPENXAML_PICKER_PROPERTY(INT32, MinValue)
+    OPENXAML_PICKER_PROPERTY(INT32, MaxValue)
+    OPENXAML_PICKER_PROPERTY(INT32, ColorSpectrumShape)
+    OPENXAML_PICKER_PROPERTY(INT32, ColorSpectrumComponents)
+#undef OPENXAML_PICKER_PROPERTY
+    virtual HRESULT STDMETHODCALLTYPE add_ColorChanged(void*, EventRegistrationToken*) { return E_NOTIMPL; }
+    virtual HRESULT STDMETHODCALLTYPE remove_ColorChanged(EventRegistrationToken) { return E_NOTIMPL; }
+};
+
+class ColorPickerObject final : public ContentControlObjectBase<openxaml::ContentControl>,
+                                public IMuxcColorPicker {
+public:
+    using PrimaryInterface = IMuxcColorPicker;
+    const wchar_t* RuntimeClassName() const override { return L"Microsoft.UI.Xaml.Controls.ColorPicker"; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        constexpr GUID picker = {0xae72b24b, 0xf93f, 0x5a19,
+            {0x8c, 0xe4, 0xa1, 0x8b, 0x73, 0xc3, 0x35, 0x6d}};
+        OPENXAML_QI_ARM(picker, IMuxcColorPicker)
+        return QueryControlInterface(iid, object);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE get_Color(ABI::Windows::UI::Color* value) override {
+        if (!value) return E_POINTER;
+        *value = color_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_Color(ABI::Windows::UI::Color value) override {
+        color_ = value;
+        return S_OK;
+    }
+private:
+    ABI::Windows::UI::Color color_{255,255,255,255};
 };
 
 class AppBarButtonObject final
@@ -9561,6 +11261,26 @@ public:
         return QueryControlInterface(iid, object);
     }
     OPENXAML_COM_BOILERPLATE()
+    ~ToolTipObject() override { if (popup_) DestroyWindow(popup_); }
+    HRESULT STDMETHODCALLTYPE get_IsOpen(boolean* value) override {
+        if (!value) return E_POINTER;
+        *value = popup_ && IsWindowVisible(popup_);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_IsOpen(boolean value) override {
+        if (popup_) {
+            if (IsWindow(popup_)) DestroyWindow(popup_);
+            popup_ = nullptr;
+        }
+        if (value) {
+            std::wstring text;
+            CollectText(Layout(), text);
+            if (!text.empty()) popup_ = ShowToolTipWindow(GetActiveWindow(), text);
+        }
+        return S_OK;
+    }
+private:
+    HWND popup_ = nullptr;
 };
 
 class ScrollViewerObject final
@@ -9637,7 +11357,8 @@ public:
 };
 
 class TextBoxObject final : public XamlElement, public ControlAbiBase,
-                            public abi::NotImpl_ITextBox {
+                            public abi::NotImpl_ITextBox,
+                            public abi::NotImpl_ITextBox2 {
 public:
     using PrimaryInterface = wuxc::ITextBox;
     openxaml::Element* Layout() override { return &layout_; }
@@ -9645,28 +11366,212 @@ public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
         if (!object) return E_POINTER;
         OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_ITextBox, wuxc::ITextBox)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_ITextBox2, wuxc::ITextBox2)
         OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_IControl, wuxc::IControl)
         return QueryElementInterface(iid, object);
     }
     OPENXAML_COM_BOILERPLATE()
-    HRESULT STDMETHODCALLTYPE get_Text(HSTRING* value) override { return HStringFromUtf8(layout_.text(), value); }
-    HRESULT STDMETHODCALLTYPE put_Text(HSTRING value) override { layout_.set_text(Utf8FromHString(value)); return S_OK; }
+    HRESULT STDMETHODCALLTYPE get_AcceptsReturn(boolean* value) override {
+        if (!value) return E_POINTER;
+        *value = multiline_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_AcceptsReturn(boolean value) override {
+        multiline_ = value != 0;
+        layout_.SetMultiline(multiline_);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_IsReadOnly(boolean* value) override {
+        if (!value) return E_POINTER;
+        *value = read_only_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_IsReadOnly(boolean value) override {
+        read_only_ = value != 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_TextWrapping(wux::TextWrapping* value) override {
+        if (!value) return E_POINTER;
+        *value = wrapping_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_TextWrapping(wux::TextWrapping value) override {
+        if (value != wux::TextWrapping_Wrap && value != wux::TextWrapping_NoWrap) return E_INVALIDARG;
+        wrapping_ = value;
+        layout_.SetWrap(value == wux::TextWrapping_Wrap);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_Text(HSTRING* value) override {
+        return WindowsCreateString(text_.data(), text_.size(), value);
+    }
+    ~TextBoxObject() override {
+        for (auto& entry : changed_) entry.second->Release();
+    }
+    HRESULT STDMETHODCALLTYPE get_PlaceholderText(HSTRING* value) override {
+        return HStringFromUtf8(layout_.placeholder_text(), value);
+    }
+    HRESULT STDMETHODCALLTYPE put_PlaceholderText(HSTRING value) override {
+        SetPlaceholder(Utf8FromHString(value));
+        return S_OK;
+    }
+    void SetPlaceholder(const std::string& value) {
+        layout_.set_placeholder_text(value);
+        layout_.Refresh();
+    }
+    HRESULT STDMETHODCALLTYPE put_Text(HSTRING value) override {
+        const auto text = Utf8FromHString(value);
+        if (text == layout_.text()) return S_OK;
+        text_.assign(WindowsGetStringRawBuffer(value, nullptr), WindowsGetStringLen(value));
+        start_ = text_.size();
+        length_ = 0;
+        // Two-way bindings may read Text synchronously from the property callback.
+        layout_.set_text(text);
+        layout_.Refresh();
+        std::vector<wuxc::ITextChangedEventHandler*> listeners;
+        for (const auto& entry : changed_) {
+            listeners.push_back(entry.second);
+            entry.second->AddRef();
+        }
+        for (auto* listener : listeners) {
+            (void)listener->Invoke(static_cast<wuxc::ITextBox*>(this), nullptr);
+            listener->Release();
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Select(INT32 start, INT32 length) override {
+        if (start < 0 || length < 0) return E_INVALIDARG;
+        start_ = std::min<size_t>(start, text_.size());
+        length_ = std::min<size_t>(length, text_.size() - start_);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SelectAll() override { return Select(0, text_.size()); }
+    HRESULT STDMETHODCALLTYPE get_SelectionStart(INT32* value) override {
+        if (!value) return E_POINTER;
+        *value = start_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_SelectionLength(INT32* value) override {
+        if (!value) return E_POINTER;
+        *value = length_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_SelectionStart(INT32 value) override { return Select(value, length_); }
+    HRESULT STDMETHODCALLTYPE put_SelectionLength(INT32 value) override { return Select(start_, value); }
+    HRESULT STDMETHODCALLTYPE Focus(wux::FocusState state, boolean* focused) override {
+        if (!focused) return E_POINTER;
+        *focused = RequestXamlFocus(*this, state);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE add_TextChanged(wuxc::ITextChangedEventHandler* handler,
+                                              EventRegistrationToken* token) override {
+        return AddTypedEvent(handler, token, changed_);
+    }
+    HRESULT STDMETHODCALLTYPE remove_TextChanged(EventRegistrationToken token) override {
+        return RemoveTypedEvent(token, changed_);
+    }
+    void InvokeIslandTapEvent(IslandTapEventKind kind,
+                              wuxi::ITappedRoutedEventArgs* args) noexcept override {
+        XamlElement::InvokeIslandTapEvent(kind, args);
+        boolean handled = 0;
+        if (kind == IslandTapEventKind::Tapped && args && IsControlEnabled() &&
+            SUCCEEDED(args->get_Handled(&handled)) && !handled &&
+            RequestXamlFocus(*this, wux::FocusState_Pointer)) args->put_Handled(1);
+    }
+    void InvokeIslandKeyEvent(bool preview, bool down,
+                              wuxi::IKeyRoutedEventArgs* args) noexcept override {
+        XamlElement::InvokeIslandKeyEvent(preview, down, args);
+        boolean handled = 0;
+        ABI::Windows::System::VirtualKey key{};
+        if (!preview && down && IsControlEnabled() && args &&
+            SUCCEEDED(args->get_Handled(&handled)) && !handled &&
+            SUCCEEDED(args->get_Key(&key)) && key == 'A' &&
+            (GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000)) {
+            SelectAll();
+            args->put_Handled(1);
+        }
+    }
+    void InvokeIslandCharacterEvent(wuxi::ICharacterReceivedRoutedEventArgs* args) noexcept override {
+        XamlElement::InvokeIslandCharacterEvent(args);
+        try {
+            WCHAR ch{};
+            boolean handled{};
+            if (read_only_ || !IsControlEnabled() || FAILED(args->get_Handled(&handled)) || handled ||
+                FAILED(args->get_Character(&ch))) return;
+            if (multiline_ && ch == L'\r') ch = L'\n';
+            if (ch < 32 && ch != 8 && !(multiline_ && ch == L'\n')) return;
+            std::wstring next = text_;
+            size_t pos = start_, count = length_;
+            if (ch == 8 && !count && pos) {
+                --pos;
+                if (pos && IS_LOW_SURROGATE(next[pos]) && IS_HIGH_SURROGATE(next[pos - 1])) --pos;
+                count = start_ - pos;
+            }
+            next.erase(pos, count);
+            if (ch != 8) next.insert(pos++, 1, ch);
+            HSTRING value = nullptr;
+            if (SUCCEEDED(WindowsCreateString(next.data(), next.size(), &value))) {
+                (void)put_Text(value);
+                if (text_ == next) Select(pos, 0);
+                WindowsDeleteString(value);
+                (void)args->put_Handled(1);
+            }
+        } catch (...) { TraceRuntime("OpenXaml: text edit failed\n"); }
+    }
     HRESULT STDMETHODCALLTYPE ApplyTemplate(boolean* value) override {
         if (!value) return E_POINTER;
         *value = layout_.ApplyTemplate() ? 1 : 0;
         return S_OK;
     }
 private:
-    openxaml::TextBox layout_;
+    class EditLayout final : public openxaml::TextBox {
+    public:
+        EditLayout() {
+            AttachVisualChild(label_);
+            label_.set_horizontal_alignment(openxaml::HorizontalAlignment::Left);
+            set_background_brush(openxaml::BrushValue::Themed(
+                {255, 32, 32, 32}, {255, 242, 242, 242}));
+        }
+        ~EditLayout() override { DetachVisualChild(label_); }
+        void SetMultiline(bool multiline) {
+            label_.set_vertical_alignment(multiline ? openxaml::VerticalAlignment::Top
+                                                   : openxaml::VerticalAlignment::Center);
+        }
+        void SetWrap(bool wrap) {
+            label_.set_text_wrapping(wrap ? openxaml::TextWrapping::Wrap : openxaml::TextWrapping::NoWrap);
+        }
+        void Refresh() {
+            label_.set_text(text().empty() ? placeholder_text() : text());
+            label_.set_font_size(14.0);
+            label_.set_foreground_brush(openxaml::BrushValue::Themed(
+                text().empty() ? openxaml::Color{255, 192, 192, 192} : openxaml::Color{255, 250, 250, 250},
+                text().empty() ? openxaml::Color{255, 90, 90, 90} : openxaml::Color{255, 26, 26, 26}));
+            label_.InvalidateRender(true);
+        }
+        std::vector<openxaml::Element*> Children() const override { return {&label_}; }
+        std::vector<openxaml::Element*> RecordedChildren() const override { return Children(); }
+        openxaml::Size MeasureOverride(openxaml::Size size) override {
+            label_.Measure(size);
+            return TextBox::MeasureOverride(size);
+        }
+        openxaml::Size ArrangeOverride(openxaml::Size size) override {
+            label_.Arrange({8, 6, std::max(0.,size.width - 16), size.height});
+            return size;
+        }
+    private:
+        mutable openxaml::TextBlock label_;
+    } layout_;
+    bool multiline_ = false, read_only_ = false;
+    wux::TextWrapping wrapping_ = wux::TextWrapping_NoWrap;
+    std::wstring text_;
+    size_t start_ = 0, length_ = 0;
+    std::map<LONGLONG, wuxc::ITextChangedEventHandler*> changed_;
 };
 
 class AutoSuggestBoxObject final
-    : public XamlElement,
-      public ControlAbiBase,
-      public wuxc::IAutoSuggestBox,
+    : public ItemsControlObjectBase<openxaml::TextBox, wuxc::IAutoSuggestBox,
+                                    wuxc::IAutoSuggestBox>,
       public wuxc::IAutoSuggestBox2 {
 public:
-    using PrimaryInterface = wuxc::IAutoSuggestBox;
     ~AutoSuggestBoxObject() override {
         WindowsDeleteString(text_member_path_);
         WindowsDeleteString(placeholder_text_);
@@ -9674,21 +11579,16 @@ public:
         if (text_box_style_) text_box_style_->Release();
         if (query_icon_) query_icon_->Release();
     }
-    openxaml::Element* Layout() override { return &layout_; }
     const wchar_t* RuntimeClassName() const override {
         return L"Windows.UI.Xaml.Controls.AutoSuggestBox";
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
         if (!object) return E_POINTER;
         OPENXAML_QI_ARM(
-            ::openxaml::iid::Windows_UI_Xaml_Controls_IAutoSuggestBox,
-            wuxc::IAutoSuggestBox)
-        OPENXAML_QI_ARM(
             ::openxaml::iid::Windows_UI_Xaml_Controls_IAutoSuggestBox2,
             wuxc::IAutoSuggestBox2)
-        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_IControl,
-                        wuxc::IControl)
-        return QueryElementInterface(iid, object);
+        return QueryItemsInterface(iid, object,
+            ::openxaml::iid::Windows_UI_Xaml_Controls_IAutoSuggestBox);
     }
     OPENXAML_COM_BOILERPLATE()
     HRESULT STDMETHODCALLTYPE ApplyTemplate(boolean* value) override {
@@ -9827,7 +11727,6 @@ private:
         return S_OK;
     }
 
-    openxaml::TextBox layout_;
     HSTRING text_member_path_ = nullptr;
     HSTRING placeholder_text_ = nullptr;
     IInspectable* header_ = nullptr;
@@ -10075,6 +11974,11 @@ class FontIconObject final : public XamlElement,
                              public abi::NotImpl_IIconElement {
 public:
     using PrimaryInterface = wuxc::IFontIcon;
+    FontIconObject() {
+        // Use the same theme default as an application TextBlock.
+        layout_.set_foreground_brush(openxaml::BrushValue::Themed(
+            {255, 242, 242, 242}, {255, 26, 26, 26}));
+    }
     openxaml::Element* Layout() override { return &layout_; }
     const wchar_t* RuntimeClassName() const override { return L"Windows.UI.Xaml.Controls.FontIcon"; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
@@ -10469,10 +12373,10 @@ public:
     TextBlockObject() : foreground_(text_, ProjectedBrushSlot::Foreground) {
         // Runtime TextBlocks inherit the active theme foreground. The layout
         // oracle deliberately keeps its probe ink when no brush is present,
-        // but ABI-created app controls need the dark-theme default rather than
+        // but ABI-created app controls need the active theme's ink rather than
         // exposing that diagnostic colour on screen.
-        text_.set_foreground_brush(openxaml::BrushValue::SolidColor(
-            {0xff, 0xf2, 0xf2, 0xf2}));
+        text_.set_foreground_brush(openxaml::BrushValue::Themed(
+            {255, 242, 242, 242}, {255, 26, 26, 26}));
     }
     openxaml::Element* Layout() override { return &text_; }
     const wchar_t* RuntimeClassName() const override {

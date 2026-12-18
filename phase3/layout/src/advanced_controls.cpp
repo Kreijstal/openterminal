@@ -5,6 +5,7 @@
 #include <limits>
 
 #include "markup.h"
+#include "text.h"
 
 namespace openxaml {
 namespace {
@@ -247,119 +248,205 @@ void ListView::NotifySelection() {
 
 namespace {
 
+// WinUI 2.8.4 TabView.xaml and TabView_themeresources.xaml. The list
+// presenter reserves four DIPs on either side for the selected tab arcs.
 constexpr double kTabRowHeight = 32.0;
-constexpr double kMinimumTabWidth = 120.0;
-constexpr double kMaximumTabWidth = 220.0;
+constexpr double kMinimumTabWidth = 100.0;
+constexpr double kMaximumTabWidth = 240.0;
+constexpr double kLeftColumnMinimum = 2.0;
+constexpr double kListInset = 2.0 + 4.0;
+constexpr double kTabIconWidth = 16.0;
+constexpr double kTabCloseWidth = 32.0;
+constexpr double kTabCloseHeight = 24.0;
 
-double TabChildWidth(Element& child) {
-    if (dynamic_cast<TabViewItem*>(&child)) {
-        return std::clamp(child.desired_size().width, kMinimumTabWidth,
-                          kMaximumTabWidth);
+struct TabStrip {
+    double header = 0.0;
+    double footer = 0.0;
+    size_t count = 0;
+
+    double start() const { return std::max(header, kLeftColumnMinimum) + kListInset; }
+    double end() const { return kListInset + footer; }
+    double equal_width(double available) const {
+        if (!count) return 0.0;
+        return std::clamp((available - start() - end()) / count,
+                          kMinimumTabWidth, kMaximumTabWidth);
     }
-    return child.desired_size().width;
+};
+
+// The WinRT collection projects the header, tabs and footer in visual order.
+TabStrip MeasureStrip(const std::vector<Element*>& children, double width, bool measure) {
+    TabStrip strip;
+    for (auto* child : children) {
+        if (dynamic_cast<TabViewItem*>(child)) {
+            if (child->visibility() == Visibility::Visible) ++strip.count;
+        } else {
+            if (measure) child->Measure({width, kTabRowHeight});
+            (strip.count ? strip.footer : strip.header) += child->desired_size().width;
+        }
+    }
+    return strip;
 }
+
+// A plain title can be projected through a presenter and a UserControl.
+// A header with a badge, editor or other visible content owns its layout.
+const TextBlock* SingleTitle(const Element* node) {
+    while (node) {
+        if (const auto* title = dynamic_cast<const TextBlock*>(node)) return title;
+        const auto children = node->Children();
+        node = nullptr;
+        for (auto* child : children) {
+            if (child->visibility() == Visibility::Collapsed) continue;
+            if (node) return nullptr;
+            node = child;
+        }
+    }
+    return nullptr;
+}
+
+struct TabChrome {
+    bool icon;
+    bool close;
+    bool compact;
+    explicit TabChrome(const std::vector<Element*>& children, bool collapsed)
+        : icon(children.size() > 2 && children[2]->visibility() == Visibility::Visible),
+          close(children.size() > 1 && children[1]->visibility() == Visibility::Visible),
+          compact(collapsed) {}
+
+    // One DIP of border on each side, icon margin 10, close margin 4.
+    // Compact retains the icon column even if the icon hasn't loaded.
+    double left() const {
+        return 1.0 + 8.0 + (compact ? kTabIconWidth : icon ? kTabIconWidth + 10.0 : 0.0);
+    }
+    double right() const {
+        return (close ? 4.0 + kTabCloseWidth + 4.0 : 8.0) + 1.0;
+    }
+    double width() const { return left() + right(); }
+};
 
 }  // namespace
 
+void TabView::set_width_mode(TabViewWidthMode value) {
+    if (width_mode_ == value) return;
+    width_mode_ = value;
+    InvalidateRender(true);
+}
+
 Size TabView::MeasureOverride(Size available) {
-    double width = 0.0;
+    const auto children = Children();
+    const auto strip = MeasureStrip(children, available.width, true);
+    const double equal = strip.equal_width(available.width);
+    double width = strip.start() + strip.end();
     double height = kTabRowHeight;
-    for (Element* child : Children()) {
-        child->Measure({available.width, kTabRowHeight});
-        width += TabChildWidth(*child);
+    for (auto* child : children) {
+        if (auto* tab = dynamic_cast<TabViewItem*>(child)) {
+            const bool fixed = width_mode_ == TabViewWidthMode::Equal;
+            tab->Measure({fixed ? equal : available.width, kTabRowHeight});
+            if (tab->visibility() == Visibility::Visible)
+                width += fixed ? equal : tab->desired_size().width;
+        }
         height = std::max(height, child->desired_size().height);
     }
-    if (std::isfinite(available.width)) width = std::min(width, available.width);
-    return {width, height};
+    return {std::min(width, available.width), height};
 }
 
 Size TabView::ArrangeOverride(Size final_size) {
+    const auto children = Children();
+    const auto strip = MeasureStrip(children, final_size.width, false);
+    const double equal = strip.equal_width(final_size.width);
     double x = 0.0;
-    for (Element* child : Children()) {
-        const double remaining = std::max(0.0, final_size.width - x);
-        const double width = std::min(TabChildWidth(*child), remaining);
-        child->Arrange({x, 0.0, width, final_size.height});
-        x += width;
+    bool in_tabs = false;
+    for (auto* child : children) {
+        if (auto* tab = dynamic_cast<TabViewItem*>(child)) {
+            if (tab->visibility() == Visibility::Collapsed) {
+                tab->Arrange({});
+                continue;
+            }
+            if (!in_tabs) x = strip.start();
+            in_tabs = true;
+            const double width = width_mode_ == TabViewWidthMode::Equal
+                                     ? equal : tab->desired_size().width;
+            const double wing = tab->overhang();
+            tab->Arrange({x - wing, 0.0, width + 2.0 * wing, final_size.height});
+            x += width;
+        } else {
+            if (in_tabs) {
+                x += kListInset;
+                in_tabs = false;
+            }
+            const double width = child->desired_size().width;
+            child->Arrange({x, 0.0, width, final_size.height});
+            x += width;
+        }
     }
     return final_size;
+}
+
+bool TabViewItem::compact() const {
+    auto* row = dynamic_cast<const TabView*>(visual_parent());
+    return !selected_ && row && row->width_mode() == TabViewWidthMode::Compact;
 }
 
 void TabViewItem::set_selected(bool value) {
     if (selected_ == value) return;
     selected_ = value;
-    set_background_brush(BrushValue::SolidColor(
-        selected_ ? Color{0xff, 0x3a, 0x3a, 0x3a}
-                  : Color{0xff, 0x24, 0x24, 0x24}));
-    InvalidateRender(false);
+    if (value) SetValue(TextWeightProperty(), static_cast<int>(TextWeight::SemiBold));
+    else ClearValue(TextWeightProperty());
+    InvalidateRender(true);
+}
+
+BrushValue TabViewItem::header_background() const {
+    // Terminal clears Background to transparent after selection changes.
+    // The selected background is a separate path in the WinUI template.
+    if (!selected_) return background_brush();
+    return BrushValue::Themed({255, 12, 12, 12}, {255, 255, 255, 255});
 }
 
 Size TabViewItem::MeasureOverride(Size available) {
-    const std::vector<Element*> children = Children();
-    const bool close_visible =
-        children.size() > 1 &&
-        children[1]->visibility() == Visibility::Visible;
-    const bool icon_visible =
-        children.size() > 2 &&
-        children[2]->visibility() == Visibility::Visible;
-    constexpr double horizontal_padding = 24.0;
-    constexpr double close_width = 32.0;
-    constexpr double icon_width = 16.0;
-    constexpr double icon_column_width = 24.0;
-
-    // ContentControl only measures its first child. The template-less TabView
-    // item has a second retained child for the close affordance, and an
-    // unmeasured child has no layout storage: Arrange records its slot, but the
-    // renderer correctly refuses to compile it. Measure the close child and
-    // reserve its width just as the WinUI template's close column does.
-    const double chrome = horizontal_padding +
-                          (close_visible ? close_width : 0.0) +
-                          (icon_visible ? icon_column_width : 0.0);
-    const Size content_available{
-        std::max(0.0, available.width - chrome), available.height};
-    const Size measured = ContentControl::MeasureOverride(content_available);
-    Size close_desired{};
-    if (close_visible) {
-        children[1]->Measure({close_width, available.height});
-        close_desired = children[1]->desired_size();
+    const auto children = Children();
+    const TabChrome chrome(children, compact());
+    const double header_width = chrome.compact ? 0.0 :
+        std::max(0.0, available.width - chrome.width());
+    const auto measured = ContentControl::MeasureOverride({header_width, available.height});
+    if (chrome.close) children[1]->Measure({kTabCloseWidth, kTabCloseHeight});
+    if (chrome.icon) children[2]->Measure({kTabIconWidth, kTabIconWidth});
+    double title = chrome.compact ? 0.0 : measured.width;
+    header_clipped_ = false;
+    const auto* row = dynamic_cast<const TabView*>(visual_parent());
+    if (row && row->width_mode() != TabViewWidthMode::Equal &&
+        !children.empty() && title > 0.0 && use_layout_rounding()) {
+        // Windows rounds a content-sized tab to the nearest pixel. When
+        // TextBlock's enclosing pixel is wider, the tab clips its arcs to
+        // the layout slot. Keep the text's own desired size unchanged.
+        if (const auto* text = SingleTitle(children.front())) {
+            const double ink = text->measured_text_width();
+            const double rounded = RoundLayoutValue(ink, dpi_scale_x);
+            if (rounded < ink && !AreClose(rounded, ink) &&
+                AreClose(title, text->desired_size().width) &&
+                AreClose(title, rounded + 1.0 / dpi_scale_x)) {
+                title = rounded;
+                header_clipped_ = true;
+            }
+        }
     }
-    Size icon_desired{};
-    if (icon_visible) {
-        children[2]->Measure({icon_width, icon_width});
-        icon_desired = children[2]->desired_size();
-    }
-    return {std::max(kMinimumTabWidth, measured.width + chrome),
-            std::max({kTabRowHeight, measured.height, close_desired.height,
-                      icon_desired.height})};
+    return {std::min(available.width, chrome.width() + title), kTabRowHeight};
 }
 
 Size TabViewItem::ArrangeOverride(Size final_size) {
-    const std::vector<Element*> children = Children();
-    if (!children.empty()) {
-        const bool close_visible =
-            children.size() > 1 &&
-            children[1]->visibility() == Visibility::Visible;
-        const bool icon_visible =
-            children.size() > 2 &&
-            children[2]->visibility() == Visibility::Visible;
-        constexpr double close_width = 32.0;
-        constexpr double icon_width = 16.0;
-        constexpr double icon_column_width = 24.0;
-        const double content_x = 12.0 +
-                                 (icon_visible ? icon_column_width : 0.0);
-        children.front()->Arrange({content_x, 0.0,
-                                   std::max(0.0, final_size.width - 24.0 -
-                                                     (close_visible ? close_width : 0.0) -
-                                                     (icon_visible ? icon_column_width : 0.0)),
-                                   final_size.height});
-        if (close_visible) {
-            children[1]->Arrange({std::max(0.0, final_size.width - close_width),
-                                  0.0, close_width, final_size.height});
-        }
-        if (icon_visible) {
-            children[2]->Arrange(
-                {12.0, std::max(0.0, (final_size.height - icon_width) / 2.0),
-                 icon_width, icon_width});
-        }
+    const auto children = Children();
+    if (children.empty()) return final_size;
+    const TabChrome chrome(children, compact());
+    const double width = std::max(0.0, final_size.width - 2 * overhang());
+    const double header_width = chrome.compact ? 0.0 : std::max(0.0, width - chrome.width());
+    auto* header = children.front();
+    header->Arrange({overhang() + chrome.left(), 0.0, header_width, final_size.height});
+    if (chrome.close) {
+        children[1]->Arrange({overhang() + std::max(0.0, width - kTabCloseWidth - 5.0),
+                              (final_size.height - kTabCloseHeight) / 2.0,
+                              kTabCloseWidth, kTabCloseHeight});
+    }
+    if (chrome.icon) {
+        children[2]->Arrange({overhang() + 9.0, (final_size.height - kTabIconWidth) / 2.0,
+                              kTabIconWidth, kTabIconWidth});
     }
     return final_size;
 }
@@ -394,25 +481,43 @@ MuxContentControl::MuxContentControl(std::string name) : type_name_(std::move(na
                "ContentControl", "Control", kTextPropertyOwner, "FrameworkElement", "UIElement"};
 }
 
+namespace {
+constexpr double navigation_row = 38.0;
+double PaneWidth(size_t count, double width) {
+    return count > 1 ? std::min(250.0, std::max(0.0, width * .30)) : 0.0;
+}
+}  // namespace
+
 Size NavigationView::MeasureOverride(Size available) {
-    const std::vector<Element*> children = Children();
+    const auto children = Children();
     if (children.empty()) return {};
-    Element* const content = children.front();
-    content->Measure(available);
-    return content->desired_size();
+    const double pane = PaneWidth(children.size(), available.width);
+    children.front()->Measure({available.width - pane, available.height});
+    const Size body = children.front()->desired_size();
+    for (size_t i = 1; i < children.size(); ++i)
+        children[i]->Measure({std::max(0.0, pane - 16), navigation_row});
+    return {body.width + pane, std::max(body.height,
+        std::min(available.height, navigation_row * (children.size() - 1)))};
 }
 
 Size NavigationView::ArrangeOverride(Size final_size) {
-    const std::vector<Element*> children = Children();
-    if (!children.empty()) {
-        children.front()->Arrange({0.0, 0.0, final_size.width, final_size.height});
+    const auto children = Children();
+    if (children.empty()) return final_size;
+    const double pane = PaneWidth(children.size(), final_size.width);
+    children.front()->Arrange({pane, 0.0, final_size.width - pane, final_size.height});
+    double y = 12.0;
+    for (size_t i = 1; i < children.size(); ++i) {
+        auto* child = children[i];
+        if (child->visibility() == Visibility::Collapsed) continue;
+        child->Arrange({8.0, y, std::max(0.0, pane - 16), navigation_row});
+        y += navigation_row;
     }
     return final_size;
 }
 
 NumberBox::NumberBox() : MuxContentControl("Microsoft.UI.Xaml.Controls.NumberBox") {
-    set_background_brush(BrushValue::SolidColor(
-        Color{0xff, 0x33, 0x33, 0x33}));
+    set_background_brush(BrushValue::Themed(
+        Color{0xff, 0x33, 0x33, 0x33}, Color{255, 242, 242, 242}));
 }
 
 Size NumberBox::MeasureOverride(Size available) {

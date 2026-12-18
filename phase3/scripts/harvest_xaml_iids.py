@@ -184,6 +184,7 @@ def main() -> None:
     if core_idl.is_file():
         idl_files.append(core_idl)
     idl_files += sorted(args.idl_dir.glob("windows.foundation*.idl"))
+    idl_files += sorted(args.idl_dir.glob("windows.graphics.display.idl"))
     # The desktop-XAML bootstrap also probes DispatcherQueue before it creates
     # WindowsXamlManager. Keep that adjacent platform contract pinned to the
     # same SDK rather than transcribing its IID.

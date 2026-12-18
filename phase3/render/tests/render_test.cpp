@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 
+#include "advanced_controls.h"
 #include "border.h"
 #include "brush.h"
 #include "case_runner.h"
@@ -250,6 +251,45 @@ void InstallTestFont() {
     for (char32_t c = 32; c < 127; ++c) metrics.advances[c] = 500.0;
     metrics.advances[0xe921] = 500.0;
     FontLibrary::Default().Add("RenderTestFont", metrics);
+}
+
+void SelectedTabPaintsItsOwnBackgroundAndWeight() {
+    InstallTestFont();
+    TabViewItem tab;
+    auto header = std::make_unique<TextBlock>();
+    header->set_text("Shell");
+    header->set_font_family("RenderTestFont");
+    header->set_font_size(12.0);
+    tab.SetContent(std::move(header));
+    tab.set_selected(true);
+    tab.set_background_brush(BrushValue::SolidColor({0, 0, 0, 0}));
+    auto render = [&] {
+        tab.Measure({240, 32});
+        tab.Arrange({0, 0, 248, 32});
+        return Build(tab, {248, 32});
+    };
+    const auto selected = render();
+    CHECK(selected.refusals.empty());
+    CHECK(selected.texts.size() == 1);
+    if (!selected.texts.empty()) CHECK(selected.texts[0].weight == TextWeight::SemiBold);
+    CHECK(!selected.rects.empty());
+    if (!selected.rects.empty()) {
+        CHECK(selected.rects.front().bounds.x > 4);
+        CHECK(selected.rects.back().bounds.x < 4);
+    }
+    bool body = false;
+    for (const auto& fill : selected.rects) {
+        if (fill.bounds.y <= 16 && fill.bounds.y + fill.bounds.height > 16) {
+            body = fill.bounds.x == 4 && fill.bounds.width == 240;
+        }
+    }
+    CHECK(body);
+    tab.set_selected(false);
+    const auto inactive = render();
+    CHECK(inactive.texts.size() == 1);
+    if (!inactive.texts.empty()) CHECK(inactive.texts[0].weight == TextWeight::Normal);
+    CHECK(inactive.rects.size() == 1);
+    if (!inactive.rects.empty()) CHECK(inactive.rects.front().bounds.width == 1);
 }
 
 void ATextBlockBecomesARunAtItsArrangedOrigin() {
@@ -1164,6 +1204,7 @@ int main() {
     ABorderPaintsFourInsetsAtTheThicknessLayoutUsed();
     ABorderThicknessWithNoBrushPaintsNothingAndRefusesNothing();
     TransparentPaintsNothingAndIsNotARefusal();
+    SelectedTabPaintsItsOwnBackgroundAndWeight();
     ATextBlockBecomesARunAtItsArrangedOrigin();
     AZeroAreaTextBlockPaintsNothing();
     AFontIconBecomesAnIconFontRun();

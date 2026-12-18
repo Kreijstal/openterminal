@@ -148,6 +148,7 @@ int main() {
     std::string order;
     bool press_fields = true;
     bool captured = false;
+    bool outside_release = false;
     bool wheel_fields = true;
     wuxi::IPointerRoutedEventArgs* retained_args = nullptr;
     EventRegistrationToken child_pressed{}, root_pressed{}, child_moved{};
@@ -207,6 +208,12 @@ int main() {
     auto* root_move = new PointerHandler([&](auto*) { order += 'N'; });
     auto* release = new PointerHandler([&](auto* args) {
         order += 'L';
+        ABI::Windows::UI::Input::IPointerPoint* point = nullptr;
+        wf::Point position{};
+        outside_release = SUCCEEDED(args->GetCurrentPoint(child, &point)) && point &&
+            SUCCEEDED(point->get_Position(&position)) &&
+            position.X == 420.0f && position.Y == 260.0f;
+        if (point) point->Release();
         wuxi::IPointer* pointer = nullptr;
         args->get_Pointer(&pointer);
         if (pointer) {
@@ -277,6 +284,7 @@ int main() {
 
     order.clear();
     SendMessageW(island, WM_LBUTTONUP, 0, MAKELPARAM(420, 260));
+    Check(outside_release, "captured release has coordinates outside the control");
     Check(order == "LX", "release balances capture and CaptureLost");
     Check(GetCapture() != island, "User32 capture released");
     order.clear();

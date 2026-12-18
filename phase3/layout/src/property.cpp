@@ -1,6 +1,8 @@
 #include "property.h"
 
-#include <memory>
+#include <cstdint>
+#include <deque>
+#include <utility>
 
 namespace openxaml {
 namespace {
@@ -9,14 +11,53 @@ namespace {
 // at static-initialisation time -- which every one of them is -- cannot run
 // before the tables it registers into exist.
 struct Registry {
-    std::vector<std::unique_ptr<DependencyProperty>> properties;
+    // A deque gives registrations stable addresses without one heap allocation
+    // per property. The name index is built only when somebody actually asks
+    // to resolve a property; constructing the WinUI metadata provider alone
+    // must not compare and copy every dependency-property name in the DLL.
+    std::deque<DependencyProperty> properties;
+    std::vector<std::uint64_t> registration_hashes;
     std::map<std::pair<std::string, std::string>, const DependencyProperty*> by_owner_and_name;
     std::vector<const DependencyProperty*> inherited;
+    bool name_index_built = false;
 };
+
+std::uint64_t RegistrationHash(std::string_view owner, std::string_view name) {
+    // FNV-1a is only the fast rejection. Equal hashes are always checked by
+    // string below, so collisions cannot turn distinct properties into one.
+    std::uint64_t hash = 14695981039346656037ull;
+    for (unsigned char value : owner) {
+        hash ^= value;
+        hash *= 1099511628211ull;
+    }
+    hash ^= 0xff;
+    hash *= 1099511628211ull;
+    for (unsigned char value : name) {
+        hash ^= value;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
 
 Registry& Table() {
     static Registry registry;
     return registry;
+}
+
+void EnsureNameIndex(Registry& registry) {
+    if (registry.name_index_built) return;
+    for (const DependencyProperty& property : registry.properties) {
+        const auto [entry, inserted] = registry.by_owner_and_name.emplace(
+            std::make_pair(std::string(property.owner()), std::string(property.name())),
+            &property);
+        if (!inserted) {
+            throw PropertyError("the property '" + std::string(property.name()) +
+                                "' is already registered on '" +
+                                std::string(property.owner()) + "'");
+        }
+        (void)entry;
+    }
+    registry.name_index_built = true;
 }
 
 }  // namespace
@@ -35,18 +76,33 @@ bool SameValue(const PropertyValue& a, const PropertyValue& b) {
 
 namespace {
 
-const DependencyProperty* Register(std::string owner, std::string name,
+template <typename Owner, typename Name>
+const DependencyProperty* Register(Owner&& owner, Name&& name,
                                    PropertyMetadata metadata, bool attached) {
     Registry& registry = Table();
-    const auto key = std::make_pair(owner, name);
-    if (registry.by_owner_and_name.count(key))
-        throw PropertyError("the property '" + name + "' is already registered on '" + owner + "'");
+    const std::string_view owner_view(owner);
+    const std::string_view name_view(name);
+    const std::uint64_t registration_hash = RegistrationHash(owner_view, name_view);
+    for (size_t index = 0; index < registry.registration_hashes.size(); ++index) {
+        if (registry.registration_hashes[index] != registration_hash) continue;
+        const DependencyProperty& existing = registry.properties[index];
+        if (existing.owner() == owner_view && existing.name() == name_view) {
+            throw PropertyError("the property '" + std::string(name_view) +
+                                "' is already registered on '" +
+                                std::string(owner_view) + "'");
+        }
+    }
 
-    registry.properties.push_back(std::make_unique<DependencyProperty>(
-        std::move(owner), std::move(name), std::move(metadata), registry.properties.size(),
-        attached));
-    const DependencyProperty* property = registry.properties.back().get();
-    registry.by_owner_and_name[key] = property;
+    registry.properties.emplace_back(
+        std::forward<Owner>(owner), std::forward<Name>(name), std::move(metadata),
+        registry.properties.size(), attached);
+    const DependencyProperty* property = &registry.properties.back();
+    registry.registration_hashes.push_back(registration_hash);
+    if (registry.name_index_built) {
+        registry.by_owner_and_name.emplace(
+            std::make_pair(std::string(property->owner()), std::string(property->name())),
+            property);
+    }
     if (property->inherits()) registry.inherited.push_back(property);
     return property;
 }
@@ -56,6 +112,12 @@ const DependencyProperty* Register(std::string owner, std::string name,
 const DependencyProperty* RegisterProperty(std::string owner, std::string name,
                                            PropertyMetadata metadata) {
     return Register(std::move(owner), std::move(name), std::move(metadata), false);
+}
+
+const DependencyProperty* RegisterLiteralProperty(std::string_view owner,
+                                                  std::string_view name,
+                                                  PropertyMetadata metadata) {
+    return Register(owner, name, std::move(metadata), false);
 }
 
 const DependencyProperty* RegisterAttachedProperty(std::string owner, std::string name,
@@ -71,8 +133,22 @@ const DependencyProperty* RegisterAttachedProperty(std::string owner, std::strin
     return Register(std::move(owner), std::move(qualified), std::move(metadata), true);
 }
 
+const DependencyProperty* RegisterLiteralAttachedProperty(std::string_view owner,
+                                                          std::string_view name,
+                                                          PropertyMetadata metadata) {
+    if (name.find('.') != std::string_view::npos) {
+        throw PropertyError("an attached property is registered under its bare name, not '" +
+                            std::string(name) + "'");
+    }
+    std::string qualified(owner);
+    qualified += ".";
+    qualified += name;
+    return Register(owner, std::move(qualified), std::move(metadata), true);
+}
+
 const DependencyProperty* FindPropertyOnOwner(const std::string& owner, const std::string& name) {
-    const Registry& registry = Table();
+    Registry& registry = Table();
+    EnsureNameIndex(registry);
     const auto found = registry.by_owner_and_name.find({owner, name});
     if (found != registry.by_owner_and_name.end()) return found->second;
     // A caller that named the owner may still be spelling an attached property
@@ -83,7 +159,8 @@ const DependencyProperty* FindPropertyOnOwner(const std::string& owner, const st
 
 const DependencyProperty* FindProperty(const std::vector<std::string>& owners,
                                        const std::string& name) {
-    const Registry& registry = Table();
+    Registry& registry = Table();
+    EnsureNameIndex(registry);
 
     // A dotted name carries its own owner: Grid.Column is Grid's property
     // whatever it is written on, and resolving it against the element's chain
@@ -111,7 +188,7 @@ const std::vector<const DependencyProperty*>& InheritedProperties() { return Tab
 const DependencyProperty* PropertyByIndex(size_t index) {
     const Registry& registry = Table();
     if (index >= registry.properties.size()) return nullptr;
-    return registry.properties[index].get();
+    return &registry.properties[index];
 }
 
 // --- DependencyObject ---------------------------------------------------------
@@ -368,37 +445,43 @@ void DependencyObject::UnregisterPropertyChangedCallback(const DependencyPropert
 double DependencyObject::GetDouble(const DependencyProperty& property) const {
     const PropertyValue& value = GetValue(property);
     if (const double* number = std::get_if<double>(&value)) return *number;
-    throw PropertyError("the property '" + property.name() + "' does not hold a double");
+    throw PropertyError("the property '" + std::string(property.name()) +
+                        "' does not hold a double");
 }
 
 int DependencyObject::GetInt(const DependencyProperty& property) const {
     const PropertyValue& value = GetValue(property);
     if (const int* number = std::get_if<int>(&value)) return *number;
-    throw PropertyError("the property '" + property.name() + "' does not hold an int");
+    throw PropertyError("the property '" + std::string(property.name()) +
+                        "' does not hold an int");
 }
 
 bool DependencyObject::GetBool(const DependencyProperty& property) const {
     const PropertyValue& value = GetValue(property);
     if (const bool* flag = std::get_if<bool>(&value)) return *flag;
-    throw PropertyError("the property '" + property.name() + "' does not hold a bool");
+    throw PropertyError("the property '" + std::string(property.name()) +
+                        "' does not hold a bool");
 }
 
 const Thickness& DependencyObject::GetThickness(const DependencyProperty& property) const {
     const PropertyValue& value = GetValue(property);
     if (const Thickness* thickness = std::get_if<Thickness>(&value)) return *thickness;
-    throw PropertyError("the property '" + property.name() + "' does not hold a Thickness");
+    throw PropertyError("the property '" + std::string(property.name()) +
+                        "' does not hold a Thickness");
 }
 
 const CornerRadius& DependencyObject::GetCornerRadius(const DependencyProperty& property) const {
     const PropertyValue& value = GetValue(property);
     if (const CornerRadius* radius = std::get_if<CornerRadius>(&value)) return *radius;
-    throw PropertyError("the property '" + property.name() + "' does not hold a CornerRadius");
+    throw PropertyError("the property '" + std::string(property.name()) +
+                        "' does not hold a CornerRadius");
 }
 
 const std::string& DependencyObject::GetString(const DependencyProperty& property) const {
     const PropertyValue& value = GetValue(property);
     if (const std::string* text = std::get_if<std::string>(&value)) return *text;
-    throw PropertyError("the property '" + property.name() + "' does not hold a string");
+    throw PropertyError("the property '" + std::string(property.name()) +
+                        "' does not hold a string");
 }
 
 void DependencyObject::SetInheritanceParent(DependencyObject* parent) {

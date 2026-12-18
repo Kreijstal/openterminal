@@ -9,8 +9,15 @@
 namespace openxaml {
 namespace {
 
-std::mutex g_runtime_text_mutex;
-std::shared_ptr<RuntimeTextProvider> g_runtime_text_provider;
+struct RuntimeTextState {
+    std::mutex mutex;
+    std::shared_ptr<RuntimeTextProvider> provider;
+};
+
+RuntimeTextState& RuntimeTextStateInstance() {
+    static RuntimeTextState state;
+    return state;
+}
 
 // --- what the runtime was observed to do --------------------------------------
 //
@@ -327,13 +334,15 @@ std::vector<double> BreakLines(const std::vector<Glyph>& glyphs, double limit) {
 }  // namespace
 
 void SetRuntimeTextProvider(std::shared_ptr<RuntimeTextProvider> provider) {
-    std::lock_guard<std::mutex> lock(g_runtime_text_mutex);
-    g_runtime_text_provider = std::move(provider);
+    RuntimeTextState& state = RuntimeTextStateInstance();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.provider = std::move(provider);
 }
 
 std::shared_ptr<RuntimeTextProvider> GetRuntimeTextProvider() {
-    std::lock_guard<std::mutex> lock(g_runtime_text_mutex);
-    return g_runtime_text_provider;
+    RuntimeTextState& state = RuntimeTextStateInstance();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.provider;
 }
 
 // --- FontLibrary --------------------------------------------------------------
@@ -451,7 +460,7 @@ std::vector<double> TextBlock::ShapedAdvances() const {
         RuntimeTextResult result;
         std::string diagnostic;
         const RuntimeTextRequest request{family, content, font_size(), kInfinity,
-                                         false, simulates_bold_};
+                                         false, text_weight()};
         if (!provider->Layout(request, result, diagnostic)) {
             runtime_text_refusal_ = diagnostic.empty()
                 ? "the runtime text provider refused the requested run"
@@ -475,7 +484,7 @@ double EmptyLineHeight(const std::string& family, double size) {
     if (std::shared_ptr<RuntimeTextProvider> provider = GetRuntimeTextProvider()) {
         RuntimeTextResult result;
         std::string diagnostic;
-        const RuntimeTextRequest request{family, std::string(), size, kInfinity, false, false};
+        const RuntimeTextRequest request{family, std::string(), size, kInfinity, false, TextWeight::Normal};
         if (!provider->Layout(request, result, diagnostic)) return 0.0;
         return result.size.height;
     }
@@ -502,7 +511,7 @@ Size TextBlock::LayoutText(double limit) const {
         std::string diagnostic;
         const RuntimeTextRequest request{
             family, content, size, limit,
-            text_wrapping() == TextWrapping::Wrap, simulates_bold_};
+            text_wrapping() == TextWrapping::Wrap, text_weight()};
         if (!provider->Layout(request, result, diagnostic)) {
             runtime_text_refusal_ = diagnostic.empty()
                 ? "the runtime text provider refused the requested run"
@@ -559,6 +568,7 @@ Size TextBlock::LayoutText(double limit) const {
 
 Size TextBlock::MeasureOverride(Size available) {
     const Size text_size = LayoutText(available.width);
+    measured_text_width_ = text_size.width;
     if (text().empty()) return text_size;
     return {CeilLayout(text_size.width, dpi_scale_x),
             CeilLayout(text_size.height, dpi_scale_y)};

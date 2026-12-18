@@ -85,6 +85,11 @@ inline HRESULT BoxPropertyValue(const openxaml::PropertyValue& value, IInspectab
     // Null boxes as a null pointer, which is how the ABI spells it -- there is
     // no object that means "no object".
     if (std::holds_alternative<std::monostate>(value)) return S_OK;
+    if (const auto* object = std::get_if<openxaml::ObjectValue>(&value)) {
+        *out = static_cast<IInspectable*>(object->get());
+        if (*out) (*out)->AddRef();
+        return S_OK;
+    }
     wf::IPropertyValueStatics* statics = BoxingStatics();
     if (!statics) return E_NOINTERFACE;
     if (const double* number = std::get_if<double>(&value))
@@ -118,12 +123,26 @@ inline HRESULT UnboxPropertyValue(IInspectable* value, const openxaml::PropertyV
         *out = std::monostate{};
         return S_OK;
     }
+    // A custom dependency property can hold a struct such as Windows.UI.Color
+    // or an app view model. Preserve its projected type and COM identity.
+    auto keep_object = [&]() -> HRESULT {
+        if (!std::holds_alternative<std::monostate>(expected) &&
+            !std::holds_alternative<openxaml::ObjectValue>(expected)) return E_NOTIMPL;
+        value->AddRef();
+        try {
+            *out = openxaml::ObjectValue(value, [](void* p) {
+                static_cast<IInspectable*>(p)->Release();
+            });
+            return S_OK;
+        } catch (const std::bad_alloc&) {
+            // shared_ptr calls its deleter if it cannot allocate a control block.
+            return E_OUTOFMEMORY;
+        }
+    };
     wf::IPropertyValue* boxed = nullptr;
     if (FAILED(value->QueryInterface(::openxaml::iid::Windows_Foundation_IPropertyValue,
                                      reinterpret_cast<void**>(&boxed)))) {
-        // Not a box at all: some other runtime class. This store holds
-        // scalars, so saying so is the only honest answer.
-        return E_NOTIMPL;
+        return keep_object();
     }
     wf::PropertyType kind = wf::PropertyType_Empty;
     HRESULT hr = boxed->get_Type(&kind);
@@ -193,10 +212,7 @@ inline HRESULT UnboxPropertyValue(IInspectable* value, const openxaml::PropertyV
                 break;
             }
             default:
-                // Every other PropertyType is a kind this store has no
-                // alternative for -- a GUID, a DateTime, an array. Refused by
-                // name rather than truncated into one it does have.
-                hr = E_NOTIMPL;
+                hr = keep_object();
                 break;
         }
     }
@@ -240,7 +256,151 @@ inline ::IInspectable* UnsetValue() {
 
 // --- PropertyMetadata ---------------------------------------------------------
 
-class PropertyMetadataObject final : public ComObject, public abi::NotImpl_IPropertyMetadata {
+// The callback receives the dependency object that owns the property. A
+// composed control has the storage on its inner XAML object, while its
+// application interfaces (e.g. KeyChordListener) live on the outer object.
+class PropertySender final : public wux::IDependencyObject {
+public:
+    PropertySender(wux::IDependencyObject* store, IInspectable* outer)
+        : store_(store), outer_(outer) {
+        store_->AddRef();
+        outer_->AddRef();
+    }
+    ~PropertySender() {
+        outer_->Release();
+        store_->Release();
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
+        if (!value) return E_POINTER;
+        if (IsEqualGUID(iid, ::openxaml::iid::Windows_UI_Xaml_IDependencyObject)) {
+            AddRef();
+            *value = static_cast<wux::IDependencyObject*>(this);
+            return S_OK;
+        }
+        return outer_->QueryInterface(iid, value);
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG count = InterlockedDecrement(&refs_);
+        if (!count) delete this;
+        return count;
+    }
+    HRESULT STDMETHODCALLTYPE GetIids(ULONG* n, IID** i) override { return outer_->GetIids(n, i); }
+    HRESULT STDMETHODCALLTYPE GetRuntimeClassName(HSTRING* name) override {
+        return outer_->GetRuntimeClassName(name);
+    }
+    HRESULT STDMETHODCALLTYPE GetTrustLevel(TrustLevel* level) override { return outer_->GetTrustLevel(level); }
+    HRESULT STDMETHODCALLTYPE GetValue(wux::IDependencyProperty* dp, IInspectable** value) override {
+        return store_->GetValue(dp, value);
+    }
+    HRESULT STDMETHODCALLTYPE SetValue(wux::IDependencyProperty* dp, IInspectable* value) override {
+        return store_->SetValue(dp, value);
+    }
+    HRESULT STDMETHODCALLTYPE ClearValue(wux::IDependencyProperty* dp) override {
+        return store_->ClearValue(dp);
+    }
+    HRESULT STDMETHODCALLTYPE ReadLocalValue(wux::IDependencyProperty* dp, IInspectable** value) override {
+        return store_->ReadLocalValue(dp, value);
+    }
+    HRESULT STDMETHODCALLTYPE GetAnimationBaseValue(wux::IDependencyProperty* dp, IInspectable** value) override {
+        return store_->GetAnimationBaseValue(dp, value);
+    }
+    HRESULT STDMETHODCALLTYPE get_Dispatcher(ABI::Windows::UI::Core::ICoreDispatcher** value) override {
+        return store_->get_Dispatcher(value);
+    }
+private:
+    LONG refs_ = 1;
+    wux::IDependencyObject* store_;
+    IInspectable* outer_;
+};
+
+class PropertyChangeArgs final : public ComObject, public wux::IDependencyPropertyChangedEventArgs {
+public:
+    PropertyChangeArgs(wux::IDependencyProperty* property, const PropertyValue& before,
+                       const PropertyValue& after) : property_(property), before_(before), after_(after) {}
+    const wchar_t* RuntimeClassName() const override {
+        return L"Windows.UI.Xaml.DependencyPropertyChangedEventArgs";
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_IDependencyPropertyChangedEventArgs,
+                        wux::IDependencyPropertyChangedEventArgs)
+        OPENXAML_QI_ARM(IID_IUnknown, wux::IDependencyPropertyChangedEventArgs)
+        OPENXAML_QI_ARM(::openxaml::iid::IInspectable, wux::IDependencyPropertyChangedEventArgs)
+        *object = nullptr;
+        return E_NOINTERFACE;
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE get_Property(wux::IDependencyProperty** value) override {
+        if (!value) return E_POINTER;
+        *value = property_;
+        property_->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_OldValue(IInspectable** value) override {
+        return BoxPropertyValue(before_, value);
+    }
+    HRESULT STDMETHODCALLTYPE get_NewValue(IInspectable** value) override {
+        return BoxPropertyValue(after_, value);
+    }
+private:
+    wux::IDependencyProperty* property_; // process-lifetime projected identity
+    PropertyValue before_, after_;
+};
+
+// Metadata is shared across instances. Carry the sender only for the duration
+// of one store operation, including any nested writes to a different object.
+struct ProjectedWrite {
+    ProjectedWrite(DependencyObject* object, wux::IDependencyObject* store, IWeakReference* outer)
+        : object(object), store(store), outer(outer), previous(current) { current = this; }
+    ~ProjectedWrite() { current = previous; }
+    DependencyObject* object;
+    wux::IDependencyObject* store;
+    IWeakReference* outer;
+    ProjectedWrite* previous;
+    inline static thread_local ProjectedWrite* current = nullptr;
+};
+
+inline constexpr GUID IID_IOpenXamlMetadata = {
+    0x6f70656e, 0x7861, 0x6d6c, {0x9e, 0x05, 0x6d, 0x65, 0x74, 0x61, 0x64, 0x70}};
+struct IOpenXamlMetadata : IUnknown {
+    virtual wux::IPropertyChangedCallback* Callback() = 0;
+};
+
+inline wux::IDependencyProperty* ProjectProperty(const DependencyProperty& property);
+
+inline PropertyChangedCallback ProjectedCallback(wux::IPropertyMetadata* metadata) {
+    IOpenXamlMetadata* ours = nullptr;
+    if (FAILED(metadata->QueryInterface(IID_IOpenXamlMetadata,
+                                         reinterpret_cast<void**>(&ours)))) return {};
+    auto* callback = ours->Callback();
+    if (callback) callback->AddRef();
+    ours->Release();
+    if (!callback) return {};
+    std::shared_ptr<wux::IPropertyChangedCallback> keep(callback, [](auto* p) { p->Release(); });
+    return [keep](DependencyObject& object, const DependencyProperty& property,
+                  const PropertyValue& before, const PropertyValue& after) {
+        auto* write = ProjectedWrite::current;
+        if (!write || write->object != &object) return;
+        auto* sender = write->store;
+        if (write->outer) {
+            IInspectable* outer = nullptr;
+            if (FAILED(write->outer->Resolve(::openxaml::iid::IInspectable, &outer)) || !outer) return;
+            sender = new (std::nothrow) PropertySender(sender, outer);
+            outer->Release();
+            if (!sender) return;
+        } else sender->AddRef();
+        auto* args = new (std::nothrow) PropertyChangeArgs(ProjectProperty(property), before, after);
+        if (args) {
+            if (FAILED(keep->Invoke(sender, args))) TraceRuntime("OpenXaml: metadata callback failed\n");
+            args->Release();
+        }
+        sender->Release();
+    };
+}
+
+class PropertyMetadataObject final : public ComObject, public abi::NotImpl_IPropertyMetadata,
+                                     public IOpenXamlMetadata {
 public:
     explicit PropertyMetadataObject(
         IInspectable* default_value,
@@ -249,6 +409,7 @@ public:
         if (default_value_) default_value_->AddRef();
         if (property_changed_) property_changed_->AddRef();
     }
+    wux::IPropertyChangedCallback* Callback() override { return property_changed_; }
     ~PropertyMetadataObject() override {
         if (property_changed_) property_changed_->Release();
         if (default_value_) default_value_->Release();
@@ -260,6 +421,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
         if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(IID_IOpenXamlMetadata, IOpenXamlMetadata)
         OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_IPropertyMetadata, wux::IPropertyMetadata)
         OPENXAML_QI_ARM(IID_IUnknown, wux::IPropertyMetadata)
         OPENXAML_QI_ARM(::openxaml::iid::IInspectable, wux::IPropertyMetadata)

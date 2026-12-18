@@ -87,7 +87,7 @@ struct RuntimeTextRequest {
     double font_size = 0.0;
     double width = 0.0;
     bool wrap = false;
-    bool bold = false;
+    TextWeight weight = TextWeight::Normal;
     // Explicit and deterministic. Callers that project FrameworkElement.Language
     // can replace this; the provider never consults the machine's user locale.
     std::string language = "en-US";
@@ -183,6 +183,10 @@ public:
     // the decision they made about it. See icon.cpp.
     void set_simulates_bold(bool value) { simulates_bold_ = value; }
     bool simulates_bold() const { return simulates_bold_; }
+    TextWeight text_weight() const {
+        return simulates_bold_ ? TextWeight::Bold
+                               : static_cast<TextWeight>(GetInt(TextWeightProperty()));
+    }
 
     // Whether the text arrived through the Text property rather than as inline
     // content. The two are not the same measurement -- see rule 7 in text.cpp,
@@ -203,6 +207,9 @@ public:
     // caller must report rather than paper over.
     std::vector<double> ShapedAdvances() const;
 
+    // Natural line width before TextBlock rounds it up to protect its ink.
+    double measured_text_width() const { return measured_text_width_; }
+
     // A platform runtime provider can honestly refuse a requested system font
     // (for example when Wine has no Segoe MDL2 Assets). Such a refusal is
     // contained at this leaf so unrelated ancestors still lay out, and is
@@ -219,6 +226,7 @@ private:
 
     bool simulates_bold_ = false;
     bool text_from_property_ = false;
+    double measured_text_width_ = 0.0;
     mutable std::string runtime_text_refusal_;
 };
 

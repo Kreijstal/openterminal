@@ -110,6 +110,7 @@ inline bool operator!=(const CornerRadius& a, const CornerRadius& b) { return !(
 enum class HorizontalAlignment { Left, Center, Right, Stretch };
 enum class VerticalAlignment { Top, Center, Bottom, Stretch };
 enum class Orientation { Horizontal, Vertical };
+enum class TextWeight { Normal = 400, SemiBold = 600, Bold = 700 };
 
 // Collapsed is not "invisible": it suspends the element from layout entirely,
 // which is a different thing from Hidden (not implemented here, because no

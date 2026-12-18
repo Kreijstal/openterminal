@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
         diagnostic.clear();
         const bool alias_layout = provider->Layout(
             {"Segoe Fluent Icons, Segoe MDL2 Assets", u8"\uea18", 20.0,
-             100.0, false, false}, aliased_icon, diagnostic);
+             100.0, false, openxaml::TextWeight::Normal}, aliased_icon, diagnostic);
         Check(alias_layout,
               diagnostic.empty() ? "private compatibility font alias lays out icon"
                                  : diagnostic.c_str());
@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
         openxaml::RuntimeTextResult own_name;
         diagnostic.clear();
         const bool own_name_layout = provider->Layout(
-            {"Symbols", u8"\uea18", 20.0, 100.0, false, false}, own_name, diagnostic);
+            {"Symbols", u8"\uea18", 20.0, 100.0, false, openxaml::TextWeight::Normal}, own_name, diagnostic);
         Check(own_name_layout,
               diagnostic.empty() ? "private font resolves under its own family name"
                                  : diagnostic.c_str());
@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
         openxaml::RuntimeTextResult private_measured;
         diagnostic.clear();
         const bool private_layout = provider->Layout(
-            {private_font_family, "Terminal", 14.0, 200.0, false, false},
+            {private_font_family, "Terminal", 14.0, 200.0, false, openxaml::TextWeight::Normal},
             private_measured, diagnostic);
         Check(private_layout,
               diagnostic.empty() ? "privately added font file lays out"
@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
     std::string test_family = "Segoe UI";
     const bool has_segoe = provider->Layout(
         {test_family, "Terminal", 14.0,
-         std::numeric_limits<double>::infinity(), false, false}, measured, diagnostic);
+         std::numeric_limits<double>::infinity(), false, openxaml::TextWeight::Normal}, measured, diagnostic);
     if (!has_segoe) {
         Check(diagnostic.find("could not resolve") != std::string::npos,
               "an absent Segoe UI installation is a named refusal");
@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
         diagnostic.clear();
         Check(provider->Layout(
                   {test_family, "Terminal", 14.0,
-                   std::numeric_limits<double>::infinity(), false, false},
+                   std::numeric_limits<double>::infinity(), false, openxaml::TextWeight::Normal},
                   measured, diagnostic),
               diagnostic.empty() ? "measure installed Latin test face"
                                  : diagnostic.c_str());
@@ -148,20 +148,50 @@ int main(int argc, char** argv) {
     diagnostic.clear();
     Check(provider->Layout(
               {"OpenXaml Definitely Missing, " + test_family, "Terminal", 14.0,
-               100.0, false, false}, explicit_second, diagnostic) &&
+               100.0, false, openxaml::TextWeight::Normal}, explicit_second, diagnostic) &&
               explicit_second.resolved_family == test_family,
           diagnostic.empty() ? "explicit family list reaches its next installed face"
                              : diagnostic.c_str());
 
+    if (has_segoe) {
+        openxaml::RuntimeTextRequest title{
+            "Segoe UI Variable, Segoe UI", "Windows PowerShell", 12.0, 400.0, false};
+        openxaml::RuntimeTextResult normal, selected;
+        diagnostic.clear();
+        Check(provider->Layout(title, normal, diagnostic), "measure tab title");
+        title.weight = openxaml::TextWeight::SemiBold;
+        Check(provider->Layout(title, selected, diagnostic), "measure selected title");
+        Check(selected.size.width > normal.size.width, "semibold changes title metrics");
+        if (normal.resolved_family == "Segoe UI Variable") {
+            // At 12 DIPs the optical size is 9 pt. The static Text instance
+            // produces different advances even at the same weight.
+            Check(std::round(normal.size.width) == 112 &&
+                  std::round(selected.size.width) == 116, "Windows 11 tab metrics");
+            openxaml::render::TextOp title_run;
+            title_run.font_family = title.family;
+            title_run.text = title.text;
+            title_run.font_size = title.font_size;
+            title_run.weight = title.weight;
+            title_run.bounds = {0, 0, 120, 32};
+            title_run.baseline = selected.baseline;
+            title_run.advances = selected.advances;
+            openxaml::render::Surface surface(120, 32, {255, 0, 0, 0});
+            const auto before = surface.pixels();
+            Check(openxaml::render::DrawDirectWriteTextRun(
+                      surface, title_run, {255, 255, 255, 255}, diagnostic) &&
+                  before != surface.pixels(), "rasterize variable semibold title");
+        }
+    }
+
     openxaml::RuntimeTextResult devanagari_face;
     diagnostic.clear();
     if (provider->Layout({"Noto Sans Devanagari", u8"क", 14.0, 100.0,
-                          false, false}, devanagari_face, diagnostic)) {
+                          false, openxaml::TextWeight::Normal}, devanagari_face, diagnostic)) {
         openxaml::RuntimeTextResult explicit_coverage;
         diagnostic.clear();
         Check(provider->Layout(
                   {test_family + ", Noto Sans Devanagari", u8"क", 14.0,
-                   100.0, false, false}, explicit_coverage, diagnostic) &&
+                   100.0, false, openxaml::TextWeight::Normal}, explicit_coverage, diagnostic) &&
                   explicit_coverage.resolved_family == "Noto Sans Devanagari",
               diagnostic.empty() ? "explicit family list continues until glyph coverage"
                                  : diagnostic.c_str());
@@ -212,7 +242,7 @@ int main(int argc, char** argv) {
     openxaml::RuntimeTextResult wrapped;
     diagnostic.clear();
     Check(provider->Layout({test_family, "Terminal runtime", 14.0, 50.0,
-                            true, true}, wrapped, diagnostic),
+                            true, openxaml::TextWeight::Bold}, wrapped, diagnostic),
           diagnostic.empty() ? "measure wrapped bold run" : diagnostic.c_str());
     openxaml::render::TextOp wrapped_run;
     wrapped_run.bounds = {0.0, 0.0, 50.0, std::ceil(wrapped.size.height) + 2.0};
@@ -222,7 +252,7 @@ int main(int argc, char** argv) {
     wrapped_run.baseline = wrapped.baseline;
     wrapped_run.advances = wrapped.advances;
     wrapped_run.wrap = true;
-    wrapped_run.bold = true;
+    wrapped_run.weight = openxaml::TextWeight::Bold;
     openxaml::render::Surface wrapped_surface(60, 80, {255, 255, 255, 255});
     diagnostic.clear();
     Check(openxaml::render::DrawDirectWriteTextRun(
@@ -284,7 +314,7 @@ int main(int argc, char** argv) {
     openxaml::RuntimeTextResult missing;
     diagnostic.clear();
     Check(!provider->Layout({"OpenXaml Definitely Missing", "A", 14.0, 100.0,
-                             false, false}, missing, diagnostic) &&
+                             false, openxaml::TextWeight::Normal}, missing, diagnostic) &&
               diagnostic.find("could not resolve") != std::string::npos,
           "missing family is named instead of substituted");
 

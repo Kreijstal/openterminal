@@ -54,6 +54,10 @@ struct BrushValue {
     Color color;
     BrushKind kind = BrushKind::Unknown;
     bool has_image_source = false;
+    // A fallback control template may supply both variants. Literal paints
+    // remain literal even when the element is moved to another theme scope.
+    bool themed = false;
+    Color light_color;
     std::string image_source;
 
     BrushValue() = default;
@@ -74,6 +78,15 @@ struct BrushValue {
 
     static BrushValue SolidColor(Color value) {
         return BrushValue{true, true, value, BrushKind::SolidColor, false, {}};
+    }
+    static BrushValue Themed(Color dark, Color light) {
+        BrushValue value = SolidColor(dark);
+        value.themed = true;
+        value.light_color = light;
+        return value;
+    }
+    Color ColorForTheme(bool light) const {
+        return light && themed ? light_color : color;
     }
     static BrushValue Image(bool has_source = false, std::string source = {}) {
         return BrushValue{true, false, {}, BrushKind::Image, has_source,

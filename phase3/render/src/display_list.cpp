@@ -1,9 +1,11 @@
 #include "display_list.h"
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
 
+#include "advanced_controls.h"
 #include "border.h"
 #include "canvas.h"
 #include "chrome.h"
@@ -130,7 +132,7 @@ struct Walker {
     }
 
     void PaintFill(const std::string& path, const std::string& what, const Rect& bounds,
-                   const Rect& local_bounds, const BrushValue& brush,
+                   const Rect& local_bounds, const Element& element, const BrushValue& brush,
                    LocalDisplayList& content) {
         if (!brush.declared) return;
         if (brush.kind == BrushKind::Image) {
@@ -155,16 +157,58 @@ struct Walker {
                    "the declared brush did not retain a supported concrete brush type");
             return;
         }
-        if (brush.color.a == 0) return;  // Transparent paints nothing, which is correct.
-        if (brush.color == ProbeInkColor()) {
+        const Color color = element.resolved_color(brush);
+        if (color.a == 0) return;  // Transparent paints nothing, which is correct.
+        if (color == ProbeInkColor()) {
             Refuse(path, what,
                    "the case paints the colour the dumps reserve for text ink, so ink and "
                    "background could not be told apart in the round trip");
             return;
         }
         if (bounds.width <= 0.0 || bounds.height <= 0.0) return;
-        out.rects.push_back(RectOp{bounds, brush.color, path, what});
-        content.commands.push_back(LocalFillRect{local_bounds, brush.color});
+        out.rects.push_back(RectOp{bounds, color, path, what});
+        content.commands.push_back(LocalFillRect{local_bounds, color});
+    }
+
+    void PaintTab(const TabViewItem& tab, const std::string& path, Rect box,
+                  const Matrix3x2& transform, LocalDisplayList& content) {
+        const auto background = tab.header_background();
+        auto fill = [&](Rect local, const BrushValue& brush) {
+            PaintFill(path, "background", transform.TransformRect(local), local,
+                      tab, brush, content);
+        };
+        if (!tab.selected()) {
+            fill(box, background);
+            // WinUI places a one-DIP separator inside the trailing edge.
+            if (box.width >= 1.0 && box.height > 16.0) {
+                fill({box.width - 1.0, 8.0, 1.0, box.height - 16.0},
+                     BrushValue::Themed({255, 62, 62, 62}, {255, 210, 210, 210}));
+            }
+            return;
+        }
+
+        // TabViewItem::UpdateTabGeometry uses round top corners and two
+        // outward bottom arcs. Convert only those arcs to horizontal spans
+        // at the device scale. The full body remains one retained fill.
+        const double wing = tab.overhang();
+        const double body = box.width - 2 * wing;
+        if (body <= 0.0 || box.height <= wing) return;
+        const double radius = std::min({8.0, body / 2.0, box.height - wing});
+        auto arc = [&](double r, bool bottom) {
+            const int rows = std::max(1, static_cast<int>(std::ceil(r * tab.dpi_scale_y)));
+            const double dy = r / rows;
+            for (int i = 0; i < rows; ++i) {
+                const double y = i * dy;
+                const double v = bottom ? y + dy / 2 : r - y - dy / 2;
+                const double inset = r - std::sqrt(std::max(0.0, r * r - v * v));
+                const double left = wing + (bottom ? -inset : inset);
+                fill({left, (bottom ? box.height - wing : 0.0) + y,
+                      box.width - 2 * left, dy}, background);
+            }
+        };
+        arc(radius, false);
+        fill({wing, radius, body, box.height - radius - wing}, background);
+        if (wing > 0.0) arc(wing, true);
     }
 
     NodeId Walk(const Element& element, const std::string& path, NodeId parent,
@@ -181,6 +225,9 @@ struct Walker {
                 visual_size.height * element.render_transform_origin().y};
             content_transform = Matrix3x2::RotationAround(
                 element.visual_transform().angle_degrees, pivot);
+        } else if (element.visual_transform().kind == VisualTransformKind::Translate) {
+            const auto offset = element.visual_transform().translation;
+            content_transform = Matrix3x2::Translation(offset.x, offset.y);
         } else if (element.visual_transform().kind == VisualTransformKind::Scale) {
             const openxaml::Point pivot{
                 visual_size.width * element.render_transform_origin().x +
@@ -191,8 +238,13 @@ struct Walker {
                 element.visual_transform().scale_x,
                 element.visual_transform().scale_y, pivot);
         }
-        const Matrix3x2 local_transform =
+        Matrix3x2 local_transform =
             content_transform.Then(Matrix3x2::Translation(origin.x, origin.y));
+        // The root crosses from XAML DIPs into the presentation surface.
+        // Keep descendants local so the compositor and hit testing agree.
+        if (!parent.value && (element.dpi_scale_x != 1 || element.dpi_scale_y != 1))
+            local_transform = local_transform.Then(Matrix3x2::ScaleAround(
+                element.dpi_scale_x, element.dpi_scale_y, {}));
         const Matrix3x2 transform_to_root = local_transform.Then(parent_to_root);
         const openxaml::Point absolute_origin =
             transform_to_root.TransformPoint(openxaml::Point{});
@@ -304,8 +356,12 @@ struct Walker {
         const Rect local_bounds{0.0, 0.0, visual_size.width, visual_size.height};
         const Rect bounds = transform_to_root.TransformRect(local_bounds);
 
-        PaintFill(path, "background", bounds, local_bounds, element.background_brush(),
-                  *content);
+        if (const auto* tab = dynamic_cast<const TabViewItem*>(&element)) {
+            PaintTab(*tab, path, local_bounds, transform_to_root, *content);
+        } else {
+            PaintFill(path, "background", bounds, local_bounds, element, element.background_brush(),
+                      *content);
+        }
 
         if (external_surface) {
             out.externals.push_back(ExternalSurfaceOp{
@@ -356,7 +412,7 @@ struct Walker {
 
         if (element.fill_brush().declared) {
             if (dynamic_cast<const Rectangle*>(&element)) {
-                PaintFill(path, "fill", bounds, local_bounds, element.fill_brush(), *content);
+                PaintFill(path, "fill", bounds, local_bounds, element, element.fill_brush(), *content);
             } else {
                 Refuse(path, "Fill",
                        "this Shape's geometry is not a rectangular local fill");
@@ -412,14 +468,14 @@ struct Walker {
                 const Rect right{actual.width - border.right, border.top, border.right,
                                  actual.height - border.top - border.bottom};
                 PaintFill(path, "border-top", transform_to_root.TransformRect(top), top,
-                          element.border_brush(), *content);
+                          element, element.border_brush(), *content);
                 PaintFill(path, "border-bottom", transform_to_root.TransformRect(bottom),
                           bottom,
-                          element.border_brush(), *content);
+                          element, element.border_brush(), *content);
                 PaintFill(path, "border-left", transform_to_root.TransformRect(left), left,
-                          element.border_brush(), *content);
+                          element, element.border_brush(), *content);
                 PaintFill(path, "border-right", transform_to_root.TransformRect(right), right,
-                          element.border_brush(), *content);
+                          element, element.border_brush(), *content);
             }
             // A BorderThickness with no BorderBrush draws nothing in the
             // runtime either, so that is not a refusal -- it is the answer.
@@ -446,7 +502,7 @@ struct Walker {
                             Refuse(path, "Foreground",
                                    "the declared text brush has no retained solid colour");
                         } else {
-                            text_color = element.foreground_brush().color;
+                            text_color = element.resolved_color(element.foreground_brush());
                         }
                     }
                     TextOp op;
@@ -457,7 +513,7 @@ struct Walker {
                     op.baseline = BaselineOf(op.font_family, op.font_size);
                     op.advances = text->ShapedAdvances();
                     op.wrap = text->text_wrapping() == TextWrapping::Wrap;
-                    op.bold = text->simulates_bold();
+                    op.weight = text->text_weight();
                     op.path = path;
                     out.texts.push_back(op);
 
@@ -470,7 +526,7 @@ struct Walker {
                     local.advances = op.advances;
                     local.color = text_color;
                     local.wrap = op.wrap;
-                    local.bold = op.bold;
+                    local.weight = op.weight;
                     local.language = op.language;
                     local.path = op.path;
                     content->commands.push_back(std::move(local));
@@ -488,7 +544,7 @@ struct Walker {
                         Refuse(path, "Foreground",
                                "the declared icon brush has no retained solid colour");
                     } else {
-                        text_color = element.foreground_brush().color;
+                        text_color = element.resolved_color(element.foreground_brush());
                     }
                 }
                 TextOp op;
@@ -498,7 +554,7 @@ struct Walker {
                 op.font_size = icon->font_size();
                 op.baseline = BaselineOf(op.font_family, op.font_size);
                 op.advances = icon->ShapedAdvances();
-                op.bold = false;
+                op.weight = TextWeight::Normal;
                 op.path = path;
                 out.texts.push_back(op);
 
@@ -510,7 +566,7 @@ struct Walker {
                 local.baseline = op.baseline;
                 local.advances = op.advances;
                 local.color = text_color;
-                local.bold = false;
+                local.weight = TextWeight::Normal;
                 local.path = op.path;
                 content->commands.push_back(std::move(local));
             }

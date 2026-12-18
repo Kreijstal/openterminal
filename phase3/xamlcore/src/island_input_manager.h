@@ -232,6 +232,7 @@ private:
     std::uint32_t pointer_frame_id_ = 0;
     IslandPointerEvent last_pointer_event_;
     bool has_last_pointer_event_ = false;
+    std::optional<std::uint32_t> handled_scan_;
     bool host_focused_ = false;
     bool reconciling_focus_ = false;
     bool focus_reconcile_pending_ = false;

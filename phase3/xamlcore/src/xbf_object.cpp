@@ -36,8 +36,11 @@ std::string ConstantText(const Constant& value) {
 class Writer {
 public:
     Writer(const Document& document, std::size_t stream_index,
-           ObjectPtr existing_root = nullptr)
+           ObjectPtr existing_root = nullptr, const Node* dictionary = nullptr)
         : document_(document), stream_index_(stream_index) {
+        if (dictionary)
+            for (const auto& [key, offset] : dictionary->resource_keys)
+                keys_.emplace(offset, key);
         if (stream_index >= document.substreams.size())
             throw Error(0, "object writer substream index is out of range");
         if (existing_root) objects_.push_back(Value::FromObject(std::move(existing_root)));
@@ -57,6 +60,7 @@ private:
     std::size_t Visit(std::size_t index) {
         const auto& nodes = document_.substreams[stream_index_].nodes;
         const auto starting_scopes = scopes_;
+        const auto start = index;
         do {
             if (index >= nodes.size()) throw Error(0, "unterminated object-writer scope");
             const Node& node = nodes[index];
@@ -69,6 +73,18 @@ private:
             Post(node);
             index = next;
         } while (scopes_ > starting_scopes && index < nodes.size());
+        // An optimized dictionary can end each value at EndInitPopScope
+        // without an AddToDictionary node. The key table is unordered and
+        // indexes the start of the value, relative to this stream.
+        if (!keys_.empty() && (index == nodes.size() ||
+                (nodes[index].type != NodeType::AddToDictionary &&
+                 nodes[index].type != NodeType::AddToDictionaryWithKey))) {
+            const auto key = keys_.find(nodes[start].offset - nodes.front().offset);
+            if (key != keys_.end()) {
+                auto value = Pop(nodes[start]);
+                TopObject(nodes[start])->dictionary[key->second] = std::move(value);
+            }
+        }
         return index;
     }
 
@@ -292,7 +308,8 @@ private:
                     // A ResourceDictionary node's optimized stream contains
                     // its own root object, as the original XBF writer expects.
                     auto payload =
-                        Writer(document_, static_cast<std::size_t>(node.substream)).Run();
+                        Writer(document_, static_cast<std::size_t>(node.substream),
+                               nullptr, &node).Run();
                     if (payload && payload->type == target->type) {
                         for (auto& [key, value] : payload->dictionary)
                             target->dictionary[key] = std::move(value);
@@ -304,7 +321,7 @@ private:
                     // with AddToDictionary nodes: their root is the synthetic
                     // collection already on the parent stream's stack.
                     (void)Writer(document_, static_cast<std::size_t>(node.substream),
-                                 target).Run();
+                                 target, &node).Run();
                     const auto property = target->type.substr(0, target->type.size() - 6);
                     const auto nested = target->properties.find(property);
                     if (nested != target->properties.end() &&
@@ -389,6 +406,7 @@ private:
     std::size_t stream_index_;
     std::size_t scopes_ = 0;
     std::size_t scopes_created_ = 0;
+    std::map<std::size_t, std::string> keys_;
     std::vector<Value> objects_;
     std::optional<Value> last_constant_;
     std::string root_class_;
@@ -605,6 +623,54 @@ std::shared_ptr<Object> WriteObjectGraph(const Document& document,
     auto result = Writer(document, stream_index).Run();
     InstallCaptionTemplates(result, DarkFrameworkResources());
     return result;
+}
+
+namespace {
+
+void ExpandDictionaries(ObjectPtr& graph, const std::filesystem::path& directory,
+                        std::set<std::filesystem::path>& loading) {
+    if (!graph) return;
+    if (graph->type == "Windows.UI.Xaml.ResourceDictionary") {
+        const auto source = graph->properties.find("Windows.UI.Xaml.ResourceDictionary.Source");
+        if (source != graph->properties.end() && source->second.kind == Value::Kind::Constant) {
+            const auto& text = source->second.constant.string_value;
+            auto relative = std::filesystem::u8path(text);
+            if (relative.has_root_path() || text.find(':') != std::string::npos ||
+                relative.extension() != ".xaml") return;
+            for (const auto& part : relative) {
+                if (part == "..") throw Error(0, "dictionary source escapes component directory");
+            }
+            relative.replace_extension(".xbf");
+            const auto path = (directory / relative).lexically_normal();
+            if (!std::filesystem::is_regular_file(path)) return;
+            if (loading.size() >= 32 || !loading.insert(path).second)
+                throw Error(0, "recursive XBF dictionary source");
+            auto loaded = WriteObjectGraph(ReadFile(path));
+            if (loaded->type != graph->type)
+                throw Error(0, "ResourceDictionary.Source is not a dictionary");
+            ExpandDictionaries(loaded, path.parent_path(), loading);
+            loading.erase(path);
+            graph = std::move(loaded);
+            return;
+        }
+    }
+    const auto expand = [&](Value& value) {
+        if (value.kind == Value::Kind::Object)
+            ExpandDictionaries(value.object, directory, loading);
+    };
+    for (auto& [_, value] : graph->properties) expand(value);
+    for (auto& value : graph->items) expand(value);
+    for (auto& [_, value] : graph->dictionary) expand(value);
+    ExpandDictionaries(graph->deferred_content, directory, loading);
+}
+
+}  // namespace
+
+std::shared_ptr<Object> LoadObjectGraph(const std::filesystem::path& path) {
+    auto root = WriteObjectGraph(ReadFile(path));
+    std::set<std::filesystem::path> loading{path.lexically_normal()};
+    ExpandDictionaries(root, path.parent_path(), loading);
+    return root;
 }
 
 std::size_t CountObjects(const std::shared_ptr<Object>& root) {

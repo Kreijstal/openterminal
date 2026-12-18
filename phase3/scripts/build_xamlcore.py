@@ -120,6 +120,7 @@ RUNTIME_CLASSES = [
     "Microsoft.UI.Xaml.Controls.BreadcrumbBar",
     "Microsoft.UI.Xaml.Controls.TabViewItem",
     "Microsoft.UI.Xaml.Controls.SplitButton",
+    "Microsoft.UI.Xaml.Controls.ColorPicker",
     "Microsoft.UI.Xaml.Controls.CommandBarFlyout",
     "Microsoft.UI.Xaml.Controls.ProgressRing",
     "Microsoft.UI.Xaml.Controls.NumberBox",
@@ -149,6 +150,8 @@ RUNTIME_CLASSES = [
     "Windows.UI.Xaml.Controls.ItemsControl",
     "Windows.UI.Xaml.Controls.ListView",
     "Windows.UI.Xaml.Controls.Primitives.Popup",
+    "Windows.UI.Xaml.Controls.Flyout",
+    "Windows.UI.Xaml.Controls.HyperlinkButton",
     "Windows.UI.Xaml.Controls.MenuFlyout",
     "Windows.UI.Xaml.Controls.MenuFlyoutItem",
     "Windows.UI.Xaml.Controls.MenuFlyoutSeparator",
@@ -175,6 +178,15 @@ RUNTIME_CLASSES = [
     "Windows.UI.Xaml.Media.FontFamily",
     "Windows.UI.Xaml.Media.ImageBrush",
     "Windows.UI.Xaml.Media.ScaleTransform",
+    "Windows.UI.Xaml.Media.TranslateTransform",
+    "Windows.UI.Xaml.Media.RectangleGeometry",
+    "Windows.UI.Xaml.Media.Animation.Storyboard",
+    "Windows.UI.Xaml.Media.Animation.DoubleAnimation",
+    "Windows.UI.Xaml.UIElement",
+    "Windows.Graphics.Display.DisplayInformation",
+    "Windows.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer",
+    "Windows.UI.Xaml.Controls.Primitives.ToggleButton",
+    "Windows.UI.Xaml.Controls.DataTemplateSelector",
     "Windows.UI.Xaml.Media.SolidColorBrush",
 ]
 
@@ -381,7 +393,7 @@ def main() -> None:
               "-DOPENXAML_STABLE_XBF_SCHEMA",
               "-static", "-static-libgcc", "-static-libstdc++"]
     libraries = ["-lruntimeobject", "-lole32", "-loleaut32", "-luuid", "-lgdi32",
-                 "-luser32", "-lmsimg32", "-ldwrite", "-ldcomp",
+                 "-luser32", "-luiautomationcore", "-lcomctl32", "-lmsimg32", "-ldwrite", "-ldcomp",
                  "-ld3d11", "-ldxgi", "-lwindowscodecs"]
 
     dll = root / "Microsoft.UI.Xaml.dll"
@@ -389,6 +401,8 @@ def main() -> None:
     run(common + ["-shared", "-o", str(dll),
                   f"-Wl,--out-implib,{import_library}",
                   str(core_src / "factory.cpp"),
+                  str(core_src / "native_popups.cpp"),
+                  str(core_src / "tab_automation.cpp"),
                   str(core_src / "core_dispatcher.cpp"),
                   str(core_src / "island_input_manager.cpp"),
                   str(core_src / "xaml_focus.cpp"),

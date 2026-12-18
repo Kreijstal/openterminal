@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace openxaml::xbf {
@@ -138,6 +139,9 @@ struct Node {
     std::vector<std::string> static_resources;
     std::vector<std::string> theme_resources;
     std::vector<StyleSetter> style_setters;
+    // Explicit dictionary entries may omit AddToDictionaryWithKey. Their
+    // custom data maps each key to a byte offset in the referenced stream.
+    std::vector<std::pair<std::string, std::uint32_t>> resource_keys;
 };
 
 struct Substream {

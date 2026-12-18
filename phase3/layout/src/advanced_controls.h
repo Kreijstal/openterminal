@@ -119,6 +119,9 @@ public:
     static const std::vector<std::string>& Owners();
     const std::vector<std::string>& PropertyOwners() const override { return Owners(); }
 
+    // Realized item containers are the list's visible content.
+    std::vector<Element*> RecordedChildren() const override { return Children(); }
+
     void set_selection_mode(SelectionMode mode);
     SelectionMode selection_mode() const { return selection_mode_; }
     bool Select(size_t index, bool extend = false);
@@ -235,6 +238,8 @@ protected:
     Size ArrangeOverride(Size final_size) override;
 };
 
+enum class TabViewWidthMode { Equal = 0, SizeToContent = 1, Compact = 2 };
+
 // TabView is populated through its WinRT TabItems vector rather than through
 // ContentControl.Content. It therefore needs a real multi-child layout
 // contract even before the complete WinUI generic.xaml template is available.
@@ -242,9 +247,15 @@ class TabView : public MuxContentControl {
 public:
     TabView() : MuxContentControl("Microsoft.UI.Xaml.Controls.TabView") {}
 
+    TabViewWidthMode width_mode() const { return width_mode_; }
+    void set_width_mode(TabViewWidthMode value);
+
 protected:
     Size MeasureOverride(Size available) override;
     Size ArrangeOverride(Size final_size) override;
+
+private:
+    TabViewWidthMode width_mode_ = TabViewWidthMode::Equal;
 };
 
 class TabViewItem : public MuxContentControl {
@@ -252,13 +263,27 @@ public:
     TabViewItem()
         : MuxContentControl("Microsoft.UI.Xaml.Controls.TabViewItem") {}
 
+    // The selected background extends into the two neighboring slots.
+    // These wings belong to the visual, not to the strip's width budget.
+    double overhang() const { return selected_ && !header_clipped_ ? 4.0 : 0.0; }
+    bool compact() const;
     void set_selected(bool value);
+    BrushValue header_background() const;
     bool selected() const { return selected_; }
+    void SetSelectionRequested(std::function<void()> callback) {
+        selection_requested_ = std::move(callback);
+    }
+    void RequestSelection() {
+        // The handler may remove the item and clear its callbacks.
+        auto callback = selection_requested_;
+        if (callback) callback();
+    }
     void SetCloseRequested(std::function<void()> callback) {
         close_requested_ = std::move(callback);
     }
     void RequestClose() {
-        if (close_requested_) close_requested_();
+        auto callback = close_requested_;
+        if (callback) callback();
     }
 
 protected:
@@ -267,7 +292,9 @@ protected:
 
 private:
     bool selected_ = false;
+    bool header_clipped_ = false;
     std::function<void()> close_requested_;
+    std::function<void()> selection_requested_;
 };
 
 }  // namespace openxaml

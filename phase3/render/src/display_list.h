@@ -74,7 +74,7 @@ struct TextOp {
     // on whatever its rasteriser rounds them to.
     std::vector<double> advances;
     bool wrap = false;
-    bool bold = false;
+    TextWeight weight = TextWeight::Normal;
     std::string language = "en-US";
     std::string path;
 };

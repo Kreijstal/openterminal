@@ -46,6 +46,10 @@ struct Object {
 std::shared_ptr<Object> WriteObjectGraph(const Document& document,
                                          std::size_t stream_index = 0);
 
+// Expand relative ResourceDictionary.Source references in the same
+// deployment. External URIs are left for the platform resource provider.
+std::shared_ptr<Object> LoadObjectGraph(const std::filesystem::path& path);
+
 std::size_t CountObjects(const std::shared_ptr<Object>& root);
 
 }  // namespace openxaml::xbf

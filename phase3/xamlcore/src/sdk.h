@@ -45,6 +45,7 @@
 #include <winstring.h>
 
 #include <windows.ui.xaml.h>
+#include <windows.graphics.display.h>
 // The pointer, key and tap handler types an element's add_/remove_ pairs take.
 // windows.ui.xaml.h only forward-declares them, and a forward declaration is
 // enough to name one in a signature but not to call AddRef on it.

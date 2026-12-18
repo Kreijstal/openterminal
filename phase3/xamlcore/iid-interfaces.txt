@@ -8,6 +8,7 @@
 # indistinguishable from the class not being implemented at all.
 
 Windows.UI.Xaml.IDependencyObject
+Windows.UI.Xaml.IDependencyPropertyChangedEventArgs
 Windows.Foundation.IUriRuntimeClass
 Windows.Foundation.IUriRuntimeClassFactory
 Windows.UI.Xaml.IDependencyObject2
@@ -56,6 +57,7 @@ Windows.UI.Xaml.Shapes.IShape
 Windows.UI.Xaml.Controls.IColumnDefinition
 Windows.UI.Xaml.Controls.IRowDefinition
 Windows.UI.Xaml.Controls.IControl
+Windows.UI.Xaml.Controls.IControlProtected
 Windows.UI.Xaml.Controls.IContentControl
 Windows.UI.Xaml.Controls.IContentControlFactory
 Windows.UI.Xaml.Controls.IPage
@@ -74,8 +76,26 @@ Windows.UI.Xaml.Controls.ICheckBoxFactory
 Windows.UI.Xaml.Controls.Primitives.IToggleButton
 Windows.UI.Xaml.Controls.IListView
 Windows.UI.Xaml.Controls.IListViewBase
+Windows.UI.Xaml.Controls.IListViewBase2
+Windows.UI.Xaml.Controls.IListViewBase4
+Windows.UI.Xaml.Controls.IItemClickEventArgs
+Windows.UI.Xaml.Controls.IDataTemplateSelector
+Windows.UI.Xaml.Controls.IDataTemplateSelectorFactory
+Windows.UI.Xaml.Media.Animation.IStoryboard
+Windows.UI.Xaml.IUIElementStatics
+Windows.Graphics.Display.IDisplayInformation
+Windows.Graphics.Display.IDisplayInformation2
+Windows.Graphics.Display.IDisplayInformationStatics
+Windows.UI.Xaml.Automation.Peers.IFrameworkElementAutomationPeerStatics
+Windows.UI.Xaml.Media.Animation.IDoubleAnimation
+Windows.UI.Xaml.Media.Animation.ITimeline
+Windows.UI.Xaml.Controls.Primitives.IToggleButtonStatics
+Windows.UI.Xaml.Media.ITranslateTransform
+Windows.UI.Xaml.Media.IRectangleGeometry
 Windows.UI.Xaml.Controls.Primitives.IPopup
 Windows.UI.Xaml.Controls.IMenuFlyout
+Windows.UI.Xaml.Controls.IFlyout
+Windows.UI.Xaml.Controls.IFlyoutFactory
 Windows.UI.Xaml.Controls.IMenuFlyoutFactory
 Windows.UI.Xaml.Controls.IMenuFlyoutItem
 Windows.UI.Xaml.Controls.IMenuFlyoutItem2
@@ -106,9 +126,14 @@ Windows.UI.Xaml.Controls.IIconSourceElement
 Windows.UI.Xaml.Controls.IIconSourceElementFactory
 Windows.UI.Xaml.Controls.IScrollViewer
 Windows.UI.Xaml.Controls.IButton
+Windows.UI.Xaml.Controls.IButtonFactory
 Windows.UI.Xaml.Controls.IButtonWithFlyout
+Windows.UI.Xaml.Controls.IHyperlinkButton
 Windows.UI.Xaml.Controls.Primitives.IButtonBase
 Windows.UI.Xaml.Controls.ITextBox
+Windows.UI.Xaml.Controls.ITextBox2
+Windows.UI.Xaml.Controls.ITextBoxStatics
+Windows.UI.Xaml.Controls.ITextBoxFactory
 Windows.UI.Xaml.Controls.IToolTip
 Windows.UI.Xaml.Controls.IToolTipFactory
 Windows.UI.Xaml.Controls.IToolTipServiceStatics
@@ -166,6 +191,7 @@ Windows.UI.Xaml.Media.Animation.ITimelineStatics
 Windows.UI.Xaml.Media.IVisualTreeHelperStatics
 Windows.UI.Xaml.Automation.IAutomationPropertiesStatics
 Windows.UI.Xaml.Automation.IAutomationPropertiesStatics2
+Windows.UI.Xaml.Automation.IAutomationPropertiesStatics5
 Windows.UI.Text.IFontWeightsStatics
 
 # Parameterized collection interfaces, named by the mangled name the SDK's
@@ -182,6 +208,7 @@ __FIVector_1_Windows__CUI__CXaml__CControls__CRowDefinition
 __FIIterable_1_Windows__CUI__CXaml__CControls__CRowDefinition
 __FIIterator_1_Windows__CUI__CXaml__CControls__CRowDefinition
 __FIVector_1_IInspectable
+__FIObservableVector_1_IInspectable
 __FIVectorView_1_IInspectable
 __FIIterable_1_IInspectable
 __FIIterator_1_IInspectable

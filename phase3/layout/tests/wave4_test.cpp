@@ -6,6 +6,7 @@
 #include "advanced_controls.h"
 #include "border.h"
 #include "markup.h"
+#include "text.h"
 
 using namespace openxaml;
 
@@ -36,8 +37,8 @@ private:
 
 class TabViewItemHarness final : public TabViewItem {
 public:
-    TabViewItemHarness()
-        : header_({110.0, 16.0}), close_({14.0, 14.0}), icon_({16.0, 16.0}) {
+    explicit TabViewItemHarness(double width = 112.0)
+        : header_({width, 16.0}), close_({14.0, 14.0}), icon_({16.0, 16.0}) {
         CHECK(AttachVisualChild(header_));
         CHECK(AttachVisualChild(close_));
         CHECK(AttachVisualChild(icon_));
@@ -64,23 +65,33 @@ private:
 
 class TabViewHarness final : public TabView {
 public:
-    TabViewItem* AddTab(bool selected) {
-        auto item = std::make_unique<TabViewItem>();
-        item->set_selected(selected);
-        TabViewItem* const pointer = item.get();
-        tabs_.push_back(std::move(item));
+    ~TabViewHarness() override {
+        for (auto& child : children_) DetachVisualChild(*child);
+    }
+    template<typename T, typename... Args>
+    T* Add(Args... args) {
+        auto child = std::make_unique<T>(args...);
+        auto* pointer = child.get();
+        CHECK(AttachVisualChild(*child));
+        children_.push_back(std::move(child));
         return pointer;
     }
-
+    TabViewItemHarness* AddTab(bool selected, double width = 112.0) {
+        auto* item = Add<TabViewItemHarness>(width);
+        item->set_selected(selected);
+        return item;
+    }
     std::vector<Element*> Children() const override {
         std::vector<Element*> children;
-        children.reserve(tabs_.size());
-        for (const auto& tab : tabs_) children.push_back(tab.get());
+        for (const auto& child : children_) children.push_back(child.get());
         return children;
     }
-
+    void Layout(double width) {
+        Measure({width, 32.0});
+        Arrange({0.0, 0.0, width, 32.0});
+    }
 private:
-    std::vector<std::unique_ptr<TabViewItem>> tabs_;
+    std::vector<std::unique_ptr<Element>> children_;
 };
 
 void VirtualizationAndSelection() {
@@ -215,17 +226,22 @@ void TabViewLaysOutItsItemCollection() {
     TabViewItem* const first = row.AddTab(true);
     TabViewItem* const second = row.AddTab(false);
 
-    row.Measure({500.0, 200.0});
-    CHECK(row.desired_size().width == 240.0);
+    row.Layout(500.0);
+    CHECK(row.width_mode() == TabViewWidthMode::Equal);
+    CHECK(row.desired_size().width == 494.0);
     CHECK(row.desired_size().height == 32.0);
-
-    row.Arrange({0.0, 0.0, 500.0, 32.0});
-    CHECK(first->layout_slot().x == 0.0);
-    CHECK(first->layout_slot().width == 120.0);
-    CHECK(second->layout_slot().x == 120.0);
-    CHECK(second->layout_slot().width == 120.0);
+    CHECK(first->layout_slot().x == 4.0);
+    CHECK(first->layout_slot().width == 248.0);
+    CHECK(second->layout_slot().x == 248.0);
+    CHECK(second->layout_slot().width == 240.0);
     CHECK(first->selected());
     CHECK(!second->selected());
+
+    row.Layout(314.0);
+    CHECK(first->layout_slot().width == 158.0);
+    CHECK(second->layout_slot().width == 150.0);
+    CHECK(second->layout_slot().x == 158.0);
+    CHECK(second->render_size().width == 150.0);
 
     int closes = 0;
     first->SetCloseRequested([&] { ++closes; });
@@ -233,21 +249,111 @@ void TabViewLaysOutItsItemCollection() {
     CHECK(closes == 1);
 }
 
+void TabViewModeAndSelectionChangesRelayoutTheStrip() {
+    TabViewHarness row;
+    auto* workspace = row.Add<FixedDesiredElement>(Size{24, 24});
+    auto* first = row.AddTab(false);
+    auto* second = row.AddTab(true, 56.0);
+    auto* footer = row.Add<FixedDesiredElement>(Size{63, 24});
+    row.Layout(399);
+    CHECK(first->layout_slot().x == 30);
+    CHECK(first->layout_slot().width == 150);
+    CHECK(footer->layout_slot().x == 336);
+
+    workspace->set_visibility(Visibility::Collapsed);
+    row.set_width_mode(TabViewWidthMode::SizeToContent);
+    row.Layout(1000);
+    CHECK(first->layout_slot().x == 8);
+    CHECK(first->layout_slot().width == 188);
+    CHECK(second->layout_slot().x == 192);
+    CHECK(second->layout_slot().width == 140);
+    CHECK(footer->layout_slot().x == 334);
+    CHECK(row.desired_size().width == 397);
+
+    row.set_width_mode(TabViewWidthMode::Compact);
+    row.Layout(1000);
+    CHECK(first->header().layout_slot().width == 0);
+    CHECK(first->layout_slot().width == 66);
+    CHECK(second->layout_slot().x == 70);
+    CHECK(second->header().layout_slot().width > 0);
+    CHECK(second->header().GetInt(TextWeightProperty()) == 600);
+    CHECK(first->header().GetInt(TextWeightProperty()) == 400);
+    CHECK(footer->layout_slot().x == 212);
+
+    first->set_selected(true);
+    second->set_selected(false);
+    row.Layout(1000);
+    CHECK(first->layout_slot().width == 196);
+    CHECK(first->header().layout_slot().width > 0);
+    CHECK(second->header().layout_slot().width == 0);
+    CHECK(second->header().GetInt(TextWeightProperty()) == 400);
+    CHECK(second->layout_slot().x == 196);
+    CHECK(second->layout_slot().width == 66);
+    row.set_width_mode(TabViewWidthMode::Equal);
+    second->set_visibility(Visibility::Collapsed);
+    row.Layout(1000);
+    CHECK(first->layout_slot().width == 248);
+    CHECK(footer->layout_slot().x == 254);
+    CHECK(row.desired_size().width == 317);
+}
+
+void ContentSizedTabClipsArcsWhenRoundingDown() {
+    FontMetrics metrics;
+    metrics.units_per_em = 1000;
+    metrics.ascender = 800;
+    metrics.descender = -200;
+    metrics.advances['a'] = 505;
+    metrics.advances['b'] = 520;
+    FontLibrary::Default().Add("TabTestFont", metrics);
+
+    TabViewHarness row;
+    auto* tab = row.Add<TabViewItem>();
+    auto label = std::make_unique<TextBlock>();
+    auto* title = label.get();
+    label->set_font_family("TabTestFont");
+    label->set_font_size(10);
+    label->set_text_from_property(true);
+    label->set_text("aaaa");
+    tab->SetContent(std::move(label));
+    tab->set_selected(true);
+    row.set_width_mode(TabViewWidthMode::SizeToContent);
+    row.Layout(500);
+    // 20.2 DIPs of text and 18 of chrome. The enclosing text pixel
+    // remains intact even when the tab clips to its 38-DIP slot.
+    CHECK(title->desired_size().width == 21);
+    CHECK(tab->layout_slot().x == 8);
+    CHECK(tab->layout_slot().width == 38);
+    CHECK(tab->overhang() == 0);
+
+    title->set_text("bbbb");
+    row.Layout(500);
+    CHECK(title->desired_size().width == 21);
+    CHECK(tab->layout_slot().x == 4);
+    CHECK(tab->layout_slot().width == 39 + 8);
+    CHECK(tab->overhang() == 4);
+
+    title->set_text("aaaa");
+    row.set_width_mode(TabViewWidthMode::Equal);
+    row.Layout(500);
+    CHECK(tab->layout_slot().width == 248);
+    CHECK(tab->overhang() == 4);
+}
+
 void TabViewItemMeasuresAndArrangesItsCloseAffordance() {
     TabViewItemHarness item;
     item.Measure({500.0, 32.0});
-    CHECK(item.desired_size().width == 190.0);
+    CHECK(item.desired_size().width == 188.0);
     CHECK(item.close().has_layout_storage());
     CHECK(item.icon().has_layout_storage());
 
     item.Arrange({0.0, 0.0, item.desired_size().width, 32.0});
-    CHECK(item.header().layout_slot().x == 36.0);
-    CHECK(item.header().layout_slot().width == 110.0);
-    CHECK(item.close().layout_slot().x == 158.0);
+    CHECK(item.header().layout_slot().x == 35.0);
+    CHECK(item.header().layout_slot().width == 112.0);
+    CHECK(item.close().layout_slot().x == 151.0);
     CHECK(item.close().layout_slot().width == 32.0);
     CHECK(item.close().render_size().width == 32.0);
-    CHECK(item.close().render_size().height == 32.0);
-    CHECK(item.icon().layout_slot().x == 12.0);
+    CHECK(item.close().render_size().height == 24.0);
+    CHECK(item.icon().layout_slot().x == 9.0);
     CHECK(item.icon().layout_slot().y == 8.0);
     CHECK(item.icon().render_size().width == 16.0);
     CHECK(item.icon().render_size().height == 16.0);
@@ -281,6 +387,8 @@ int main() {
     NavigationViewContentAlwaysUsesTheControlBounds();
     PopupFlyoutAndMuxc();
     TabViewLaysOutItsItemCollection();
+    TabViewModeAndSelectionChangesRelayoutTheStrip();
     TabViewItemMeasuresAndArrangesItsCloseAffordance();
+    ContentSizedTabClipsArcsWhenRoundingDown();
     ControlMarkup();
 }

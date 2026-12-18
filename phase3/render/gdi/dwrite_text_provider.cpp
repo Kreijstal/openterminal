@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -133,25 +134,29 @@ struct ResolvedFont {
     std::wstring family_name;
     std::string family_utf8;
     IDWriteFontCollection* collection = nullptr;
-    ComPtr<IDWriteFont> font;
     ComPtr<IDWriteFontFace> face;
 };
 
 class DirectWriteProvider;
-std::mutex g_provider_mutex;
-std::shared_ptr<DirectWriteProvider> g_provider;
-// Files handed to this process by name rather than by manifest. Read once, when
-// the provider builds its private collection; see AddPrivateDirectWriteFontFile.
-std::vector<std::wstring> g_added_font_paths;
+struct ProviderState {
+    std::mutex mutex;
+    std::shared_ptr<DirectWriteProvider> provider;
+    // Files handed to this process by name rather than by manifest. Read once,
+    // when the provider builds its private collection.
+    std::vector<std::wstring> added_font_paths;
+};
+
+ProviderState& ProviderStateInstance();
 
 class DirectWriteProvider final : public RuntimeTextProvider,
                                   public std::enable_shared_from_this<DirectWriteProvider> {
 public:
     bool Initialize(std::string& diagnostic) {
         if (!LoadPrivateFontAliases(diagnostic)) return false;
+        ProviderState& state = ProviderStateInstance();
         private_font_paths_.insert(private_font_paths_.end(),
-                                   g_added_font_paths.begin(),
-                                   g_added_font_paths.end());
+                                   state.added_font_paths.begin(),
+                                   state.added_font_paths.end());
         HRESULT hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
                                           __uuidof(IDWriteFactory),
                                           reinterpret_cast<IUnknown**>(factory_.put()));
@@ -167,6 +172,13 @@ public:
             diagnostic = HrMessage("GetSystemFontCollection", hr);
             return false;
         }
+        // The legacy collection exposes only named instances of variable
+        // families. Keep it for existing names and private font aliases.
+        if (SUCCEEDED(factory_->QueryInterface(__uuidof(IDWriteFactory6),
+                reinterpret_cast<void**>(variable_factory_.put())))) {
+            variable_factory_->GetSystemFontCollection(
+                FALSE, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, typographic_.put());
+        }
         if (!private_font_paths_.empty() &&
             !BuildPrivateFontCollection(diagnostic)) {
             return false;
@@ -178,7 +190,7 @@ public:
                             std::string& resolved_family,
                             std::string& diagnostic) override {
         ResolvedFont resolved;
-        if (!Resolve(family, false, resolved, diagnostic)) return false;
+        if (!Resolve(family, TextWeight::Normal, 0.0, resolved, diagnostic)) return false;
         DWRITE_FONT_METRICS native{};
         resolved.face->GetMetrics(&native);
         if (!native.designUnitsPerEm) {
@@ -205,9 +217,9 @@ public:
         std::wstring text;
         if (!Widen(request.text, text, diagnostic)) return false;
         ResolvedFont line_font;
-        if (!Resolve(request.family, request.bold, line_font, diagnostic)) return false;
+        if (!Resolve(request.family, request.weight, request.font_size, line_font, diagnostic)) return false;
         ResolvedFont glyph_font;
-        if (!Resolve(request.family, request.bold, glyph_font, diagnostic, &text)) return false;
+        if (!Resolve(request.family, request.weight, request.font_size, glyph_font, diagnostic, &text)) return false;
 
         std::wstring locale;
         if (!Widen(request.language, locale, diagnostic) || locale.empty()) {
@@ -216,11 +228,7 @@ public:
         }
 
         ComPtr<IDWriteTextFormat> format;
-        HRESULT hr = factory_->CreateTextFormat(
-            glyph_font.family_name.c_str(), glyph_font.collection,
-            request.bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            static_cast<FLOAT>(request.font_size), locale.c_str(), format.put());
+        HRESULT hr = CreateFormat(glyph_font, request.weight, request.font_size, locale, format);
         if (FAILED(hr)) {
             diagnostic = HrMessage("CreateTextFormat", hr);
             return false;
@@ -403,7 +411,33 @@ private:
         return true;
     }
 
-    bool Resolve(const std::string& family, bool bold, ResolvedFont& result,
+    // XAML expresses FontSize in DIPs and the optical size axis in points.
+    // Use the same axis values for measuring and for the retained glyph face.
+    static std::array<DWRITE_FONT_AXIS_VALUE, 2> Axes(TextWeight weight, double size) {
+        return {{{DWRITE_FONT_AXIS_TAG_WEIGHT, static_cast<float>(weight)},
+                 {DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, static_cast<float>(size * 72.0 / 96.0)}}};
+    }
+
+    HRESULT CreateFormat(const ResolvedFont& font, TextWeight weight, double size,
+                         const std::wstring& locale, ComPtr<IDWriteTextFormat>& format) {
+        if (font.collection == typographic_.get()) {
+            const auto axes = Axes(weight, size);
+            ComPtr<IDWriteTextFormat3> variable;
+            HRESULT hr = variable_factory_->CreateTextFormat(
+                font.family_name.c_str(), font.collection, axes.data(), axes.size(),
+                static_cast<float>(size), locale.c_str(), variable.put());
+            if (FAILED(hr)) return hr;
+            return variable->QueryInterface(__uuidof(IDWriteTextFormat),
+                                             reinterpret_cast<void**>(format.put()));
+        }
+        return factory_->CreateTextFormat(
+            font.family_name.c_str(), font.collection, static_cast<DWRITE_FONT_WEIGHT>(weight),
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            static_cast<float>(size), locale.c_str(), format.put());
+    }
+
+    bool Resolve(const std::string& family, TextWeight weight, double size,
+                 ResolvedFont& result,
                  std::string& diagnostic, const std::wstring* text = nullptr) {
         const std::vector<std::wstring> candidates = FamilyCandidates(family, diagnostic);
         if (candidates.empty()) return false;
@@ -414,6 +448,7 @@ private:
                 IDWriteFontCollection* collection;
             };
             std::vector<Lookup> lookups{{&candidate, collection_.get()}};
+            if (typographic_) lookups.push_back({&candidate, typographic_.get()});
             // A face this process was handed answers to the family name written
             // in the file. Reaching it only through an alias would make a font
             // loaded under its own name unresolvable, which is what the ink
@@ -436,21 +471,28 @@ private:
                 }
                 if (!exists) continue;
                 found_installed_family = true;
-                ComPtr<IDWriteFontFamily> found_family;
-                hr = lookup.collection->GetFontFamily(index, found_family.put());
+                ComPtr<IDWriteFont> font;
+                if (lookup.collection == typographic_.get()) {
+                    const auto axes = Axes(weight, size);
+                    ComPtr<IDWriteFontList2> matches;
+                    // Family-wide line metrics have no requested optical size.
+                    hr = typographic_->GetMatchingFonts(name.c_str(), axes.data(),
+                                                        size > 0.0 ? axes.size() : 1, matches.put());
+                    if (FAILED(hr) || !matches->GetFontCount()) continue;
+                    hr = static_cast<IDWriteFontList*>(matches.get())->GetFont(0, font.put());
+                } else {
+                    ComPtr<IDWriteFontFamily> found_family;
+                    hr = lookup.collection->GetFontFamily(index, found_family.put());
+                    if (SUCCEEDED(hr))
+                        hr = found_family->GetFirstMatchingFont(
+                            static_cast<DWRITE_FONT_WEIGHT>(weight), DWRITE_FONT_STRETCH_NORMAL,
+                            DWRITE_FONT_STYLE_NORMAL, font.put());
+                }
                 if (FAILED(hr)) {
-                    diagnostic = HrMessage("GetFontFamily", hr);
+                    diagnostic = HrMessage("Match font family", hr);
                     return false;
                 }
-                hr = found_family->GetFirstMatchingFont(
-                    bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                    result.font.put());
-                if (FAILED(hr)) {
-                    diagnostic = HrMessage("GetFirstMatchingFont", hr);
-                    return false;
-                }
-                hr = result.font->CreateFontFace(result.face.put());
+                hr = font->CreateFontFace(result.face.put());
                 if (FAILED(hr)) {
                     diagnostic = HrMessage("CreateFontFace", hr);
                     return false;
@@ -464,10 +506,9 @@ private:
                         if (!missing_glyph) return false;
                         diagnostic.clear();
                         result.face.Reset();
-                    result.font.Reset();
-                    result.family_name.clear();
-                    result.family_utf8.clear();
-                    result.collection = nullptr;
+                        result.family_name.clear();
+                        result.family_utf8.clear();
+                        result.collection = nullptr;
                         continue;
                     }
                 }
@@ -557,6 +598,8 @@ private:
     }
 
     ComPtr<IDWriteFactory> factory_;
+    ComPtr<IDWriteFactory6> variable_factory_;
+    ComPtr<IDWriteFontCollection2> typographic_;
     ComPtr<IDWriteFontCollection> collection_;
     ComPtr<IDWriteFontCollection1> private_collection_;
     std::vector<std::wstring> private_font_paths_;
@@ -564,6 +607,11 @@ private:
 
     friend class GlyphRenderer;
 };
+
+ProviderState& ProviderStateInstance() {
+    static ProviderState state;
+    return state;
+}
 
 class GlyphRenderer final : public IDWriteTextRenderer {
 public:
@@ -790,7 +838,7 @@ bool DirectWriteProvider::Draw(Surface& surface, const TextOp& run, Color ink,
     std::wstring text;
     if (!Widen(run.text, text, diagnostic)) return false;
     ResolvedFont glyph_font;
-    if (!Resolve(run.font_family, run.bold, glyph_font, diagnostic, &text)) return false;
+    if (!Resolve(run.font_family, run.weight, run.font_size, glyph_font, diagnostic, &text)) return false;
 
     // One line, placed by us.
     //
@@ -869,7 +917,7 @@ bool DirectWriteProvider::Draw(Surface& surface, const TextOp& run, Color ink,
     // only thing that keeps that honest is checking it agrees with every number
     // the layout retained.
     ResolvedFont line_font;
-    if (!Resolve(run.font_family, run.bold, line_font, diagnostic)) return false;
+    if (!Resolve(run.font_family, run.weight, run.font_size, line_font, diagnostic)) return false;
     std::wstring locale;
     if (!Widen(run.language, locale, diagnostic) || locale.empty()) {
         if (diagnostic.empty()) diagnostic = "DirectWrite text requires an explicit language";
@@ -877,7 +925,7 @@ bool DirectWriteProvider::Draw(Surface& surface, const TextOp& run, Color ink,
     }
     RuntimeTextResult validation;
     if (!Layout(RuntimeTextRequest{run.font_family, run.text, run.font_size,
-                                   run.bounds.width, run.wrap, run.bold, run.language},
+                                   run.bounds.width, run.wrap, run.weight, run.language},
                 validation, diagnostic)) {
         return false;
     }
@@ -912,11 +960,7 @@ bool DirectWriteProvider::Draw(Surface& surface, const TextOp& run, Color ink,
     }
 
     ComPtr<IDWriteTextFormat> format;
-    HRESULT hr = factory_->CreateTextFormat(
-        glyph_font.family_name.c_str(), glyph_font.collection,
-        run.bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        static_cast<FLOAT>(run.font_size), locale.c_str(), format.put());
+    HRESULT hr = CreateFormat(glyph_font, run.weight, run.font_size, locale, format);
     if (FAILED(hr)) { diagnostic = HrMessage("CreateTextFormat", hr); return false; }
     DWRITE_FONT_METRICS line_metrics{};
     line_font.face->GetMetrics(&line_metrics);
@@ -969,13 +1013,14 @@ bool AddPrivateDirectWriteFontFile(const std::string& path, std::string& diagnos
         diagnostic = "a private DirectWrite font file needs a path";
         return false;
     }
-    std::lock_guard<std::mutex> lock(g_provider_mutex);
-    if (g_provider) {
+    ProviderState& state = ProviderStateInstance();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.provider) {
         diagnostic = "the DirectWrite provider is already installed; a private font "
                      "file offered now would never reach its collection";
         return false;
     }
-    g_added_font_paths.push_back(std::move(wide));
+    state.added_font_paths.push_back(std::move(wide));
     return true;
 }
 
@@ -985,13 +1030,14 @@ namespace {
 // DirectWrite factory; it does not need TextBlock to start measuring through
 // one, and those are two different decisions that used to be one.
 std::shared_ptr<DirectWriteProvider> EnsureProvider(std::string& diagnostic) {
-    std::lock_guard<std::mutex> lock(g_provider_mutex);
-    if (!g_provider) {
+    ProviderState& state = ProviderStateInstance();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.provider) {
         auto provider = std::make_shared<DirectWriteProvider>();
         if (!provider->Initialize(diagnostic)) return nullptr;
-        g_provider = std::move(provider);
+        state.provider = std::move(provider);
     }
-    return g_provider;
+    return state.provider;
 }
 
 }  // namespace

@@ -429,7 +429,7 @@ const std::vector<std::string>& OwnersFor(const std::string& type) {
 // there are two.
 void ApplyProperty(MarkupNode& node, const DependencyProperty& property,
                    const std::string& value) {
-    const std::string& name = property.name();
+    const std::string name(property.name());
     const auto assign = [&](PropertyValue parsed) {
         node.properties.push_back(MarkupProperty{&property, std::move(parsed)});
     };

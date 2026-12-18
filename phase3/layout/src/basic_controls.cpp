@@ -112,8 +112,8 @@ ToolTip::ToolTip() {
 // then measured the same Button empty at [20, 13] and took the sum apart.
 
 ComboBox::ComboBox() {
-    set_background_brush(BrushValue::SolidColor(
-        Color{0xff, 0x33, 0x33, 0x33}));
+    set_background_brush(BrushValue::Themed(
+        Color{0xff, 0x33, 0x33, 0x33}, Color{255, 242, 242, 242}));
 }
 
 Size ComboBox::MeasureOverride(Size available) {
@@ -129,8 +129,8 @@ Size ComboBox::ArrangeOverride(Size final_size) {
 }
 
 ToggleSwitch::ToggleSwitch() {
-    set_background_brush(BrushValue::SolidColor(
-        Color{0xff, 0x55, 0x55, 0x55}));
+    set_background_brush(BrushValue::Themed(
+        Color{0xff, 0x55, 0x55, 0x55}, Color{255, 184, 184, 184}));
 }
 
 Size ToggleSwitch::MeasureOverride(Size available) {

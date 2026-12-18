@@ -286,9 +286,9 @@ void read_custom_data(Reader& reader, const Metadata& metadata, Node& node) {
         version == 12) {
         if (version == 12) {
             repeat(reader, true, [&] {
-                (void)shared_string(reader, metadata);
+                auto key = shared_string(reader, metadata);
                 (void)reader.u64();
-                (void)reader.seven_bit();
+                node.resource_keys.emplace_back(std::move(key), reader.seven_bit());
             });
             repeat(reader, true, [&] { (void)shared_string(reader, metadata); });
             repeat(reader, true, [&] {
@@ -301,8 +301,8 @@ void read_custom_data(Reader& reader, const Metadata& metadata, Node& node) {
         }
         auto keyed = [&] {
             repeat(reader, true, [&] {
-                (void)shared_string(reader, metadata);
-                (void)reader.seven_bit();
+                auto key = shared_string(reader, metadata);
+                node.resource_keys.emplace_back(std::move(key), reader.seven_bit());
             });
         };
         keyed();

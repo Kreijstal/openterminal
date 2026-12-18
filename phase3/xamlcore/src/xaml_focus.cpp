@@ -194,17 +194,29 @@ using LosingFocusArgs = FocusChangingEventArgsObject<
 class KeyRoutedEventArgsObject final
     : public ComObject,
       public ABI::Windows::UI::Xaml::Input::IKeyRoutedEventArgs,
-      public ABI::Windows::UI::Xaml::Input::IKeyRoutedEventArgs2 {
+      public ABI::Windows::UI::Xaml::Input::IKeyRoutedEventArgs2,
+      public ABI::Windows::UI::Xaml::IRoutedEventArgs {
 public:
-    explicit KeyRoutedEventArgsObject(const IslandKeyEvent& event) noexcept
+    KeyRoutedEventArgsObject(const IslandKeyEvent& event, XamlFocusTarget& source) noexcept
         : key_(static_cast<ABI::Windows::System::VirtualKey>(event.virtual_key)),
-          status_(PhysicalStatus(event.status)) {}
+          status_(PhysicalStatus(event.status)) {
+        source.CopyFocusInspectable(&source_);
+    }
+    ~KeyRoutedEventArgsObject() override { if (source_) source_->Release(); }
+    HRESULT STDMETHODCALLTYPE get_OriginalSource(IInspectable** value) override {
+        if (!value) return E_POINTER;
+        *value = source_;
+        if (source_) source_->AddRef();
+        return S_OK;
+    }
 
     const wchar_t* RuntimeClassName() const override {
         return L"Windows.UI.Xaml.Input.KeyRoutedEventArgs";
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
         if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_IRoutedEventArgs,
+                        ABI::Windows::UI::Xaml::IRoutedEventArgs)
         OPENXAML_QI_ARM(IID_IKeyRoutedEventArgs,
                         ABI::Windows::UI::Xaml::Input::IKeyRoutedEventArgs)
         OPENXAML_QI_ARM(IID_IKeyRoutedEventArgs2,
@@ -246,6 +258,7 @@ public:
     bool handled() const noexcept { return handled_; }
 
 private:
+    IInspectable* source_ = nullptr;
     ABI::Windows::System::VirtualKey key_;
     ABI::Windows::UI::Core::CorePhysicalKeyStatus status_{};
     bool handled_ = false;
@@ -661,7 +674,10 @@ bool ParentPointToLocal(const openxaml::Element& element,
              parent.y - element.render_origin().y};
     const openxaml::VisualTransform& transform = element.visual_transform();
     if (transform.kind == openxaml::VisualTransformKind::Unsupported) return false;
-    if (transform.kind == openxaml::VisualTransformKind::Rotate) {
+    if (transform.kind == openxaml::VisualTransformKind::Translate) {
+        local.x -= transform.translation.x;
+        local.y -= transform.translation.y;
+    } else if (transform.kind == openxaml::VisualTransformKind::Rotate) {
         const openxaml::Size size = element.render_size();
         const openxaml::Point pivot{
             size.width * element.render_transform_origin().x,
@@ -675,6 +691,12 @@ bool ParentPointToLocal(const openxaml::Element& element,
         local = {x * cosine - y * sine + pivot.x,
                  x * sine + y * cosine + pivot.y};
     }
+    // Captured pointer events can have valid coordinates outside the
+    // element or its clip. Only hit testing should reject those positions.
+    return true;
+}
+
+bool ContainsLocalPoint(const openxaml::Element& element, openxaml::Point local) noexcept {
     const openxaml::VisualClip& clip = element.visual_clip();
     if (clip.kind == openxaml::VisualClipKind::Unsupported) return false;
     if (clip.kind == openxaml::VisualClipKind::Rectangle &&
@@ -705,7 +727,8 @@ XamlFocusTarget* HitTest(openxaml::Element& element,
                          openxaml::Point parent_point) {
     if (element.visibility() != openxaml::Visibility::Visible) return nullptr;
     openxaml::Point local;
-    if (!ParentPointToLocal(element, parent_point, local)) return nullptr;
+    if (!ParentPointToLocal(element, parent_point, local) ||
+        !ContainsLocalPoint(element, local)) return nullptr;
     std::vector<openxaml::Element*> children = OrderedHitChildren(element);
     for (auto child = children.rbegin(); child != children.rend(); ++child) {
         if (!*child) continue;
@@ -1035,6 +1058,12 @@ bool DispatchPointerToRoute(
         return false;
     }
     for (XamlFocusTarget* current : route.targets) {
+        if (event.kind == IslandPointerEventKind::Pressed) {
+            auto* el = current->FocusLayoutElement();
+            TraceIslandInput("OpenXaml input event=pointer-press node=%llu type=%s\n",
+                             static_cast<unsigned long long>(el->render_node_id()),
+                             el->TypeName().c_str());
+        }
         current->InvokeIslandPointerEvent(event.kind, args);
         if (args->handled()) break;
     }
@@ -1339,7 +1368,7 @@ bool XamlFocusScope::OnIslandKey(const IslandKeyEvent& event) noexcept {
                      active_ ? 1 : 0,
                      static_cast<unsigned>(route.targets.size()));
     if (route.empty()) return false;
-    auto* args = new (std::nothrow) KeyRoutedEventArgsObject(event);
+    auto* args = new (std::nothrow) KeyRoutedEventArgsObject(event, *route.targets.front());
     if (!args) {
         return false;
     }

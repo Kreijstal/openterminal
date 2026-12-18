@@ -75,8 +75,20 @@ ABI::Windows::UI::Xaml::Controls::ICheckBox
 ABI::Windows::UI::Xaml::Controls::Primitives::IToggleButton
 ABI::Windows::UI::Xaml::Controls::IListView
 ABI::Windows::UI::Xaml::Controls::IListViewBase
+ABI::Windows::UI::Xaml::Controls::IListViewBase2
+ABI::Windows::UI::Xaml::Controls::IListViewBase4
+ABI::Windows::UI::Xaml::Controls::IDataTemplateSelector
+ABI::Windows::UI::Xaml::Media::Animation::IStoryboard
+ABI::Windows::UI::Xaml::IUIElementStatics
+ABI::Windows::Graphics::Display::IDisplayInformation
+ABI::Windows::Graphics::Display::IDisplayInformation2
+ABI::Windows::Graphics::Display::IDisplayInformationStatics
+ABI::Windows::UI::Xaml::Automation::Peers::IFrameworkElementAutomationPeerStatics
+ABI::Windows::UI::Xaml::Media::Animation::IDoubleAnimation
+ABI::Windows::UI::Xaml::Media::Animation::ITimeline
 ABI::Windows::UI::Xaml::Controls::Primitives::IPopup
 ABI::Windows::UI::Xaml::Controls::IMenuFlyout
+ABI::Windows::UI::Xaml::Controls::IFlyout
 ABI::Windows::UI::Xaml::Controls::IMenuFlyoutItem
 ABI::Windows::UI::Xaml::Controls::IMenuFlyoutItem2
 ABI::Windows::UI::Xaml::Controls::IMenuFlyoutItem3
@@ -100,8 +112,11 @@ ABI::Windows::UI::Xaml::Controls::IIconSourceElement
 ABI::Windows::UI::Xaml::Controls::IScrollViewer
 ABI::Windows::UI::Xaml::Controls::IButton
 ABI::Windows::UI::Xaml::Controls::IButtonWithFlyout
+ABI::Windows::UI::Xaml::Controls::IHyperlinkButton
 ABI::Windows::UI::Xaml::Controls::Primitives::IButtonBase
 ABI::Windows::UI::Xaml::Controls::ITextBox
+ABI::Windows::UI::Xaml::Controls::ITextBox2
+ABI::Windows::UI::Xaml::Controls::ITextBoxStatics
 ABI::Windows::UI::Xaml::Controls::IToolTip
 ABI::Windows::UI::Xaml::Controls::IToolTipServiceStatics
 ABI::Windows::UI::Xaml::Controls::Primitives::IThumb
@@ -132,6 +147,7 @@ ABI::Windows::UI::Xaml::Controls::IGridStatics
 ABI::Windows::UI::Xaml::Controls::Primitives::ILayoutInformationStatics
 ABI::Windows::UI::Xaml::Automation::IAutomationPropertiesStatics
 ABI::Windows::UI::Xaml::Automation::IAutomationPropertiesStatics2
+ABI::Windows::UI::Xaml::Automation::IAutomationPropertiesStatics5
 ABI::Windows::UI::Text::IFontWeightsStatics
 
 # Value-type helper used by generated Terminal animation code.

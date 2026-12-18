@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "elements.h"
+#include "tab_automation.h"
 #include "dcomp_scene_backend.h"
 #include "dwrite_text_provider.h"
 #include "fonts.h"
@@ -68,7 +69,7 @@ public:
         run.baseline = request.text.baseline;
         run.advances = request.text.advances;
         run.wrap = request.text.wrap;
-        run.bold = request.text.bold;
+        run.weight = request.text.weight;
         run.language = request.text.language;
         return openxaml::render::DrawDirectWriteTextRun(
             surface, run, request.text.color, diagnostic);
@@ -513,10 +514,17 @@ public:
             IID_IOpenXamlNative, reinterpret_cast<void**>(&native));
         if (FAILED(queried) || !native) return E_INVALIDARG;
         openxaml::Element* const element = native->LayoutElement();
-        if (element)
-            *result = GoToStateInTemplate(
-                *element, Utf8FromHString(state), use_transitions != 0)
-                ? 1 : 0;
+        try {
+            if (element)
+                *result = GoToStateInTemplate(
+                    *element, Utf8FromHString(state), use_transitions != 0)
+                    ? 1 : 0;
+        } catch (const std::exception& e) {
+            TraceRuntime("OpenXaml: visual state failed\n");
+            TraceRuntime(e.what());
+            native->Release();
+            return E_INVALIDARG;
+        }
         native->Release();
         return S_OK;
     }
@@ -752,11 +760,13 @@ public:
     }
     HRESULT STDMETHODCALLTYPE get_AllowDependentAnimations(boolean* value) override {
         if (!value) return E_POINTER;
-        *value = allow_dependent_animations_;
+        // The GDI backend cannot animate layout-dependent properties.
+        // Applications must take their direct (unanimated) layout path.
+        *value = 0;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE put_AllowDependentAnimations(boolean value) override {
-        allow_dependent_animations_ = value != 0;
+    HRESULT STDMETHODCALLTYPE put_AllowDependentAnimations(boolean) override {
+        // A request to enable dependent animations cannot change backend support.
         return S_OK;
     }
 #define OPENXAML_NULL_TIMELINE_PROPERTY(name)                                 \
@@ -773,15 +783,14 @@ public:
     OPENXAML_NULL_TIMELINE_PROPERTY(FillBehavior)
     OPENXAML_NULL_TIMELINE_PROPERTY(RepeatBehavior)
 #undef OPENXAML_NULL_TIMELINE_PROPERTY
-private:
-    boolean allow_dependent_animations_ = 0;
 };
 
 class AutomationPropertiesFactory final
     : public ComObject,
       public IActivationFactory,
       public abi::NotImpl_IAutomationPropertiesStatics,
-      public abi::NotImpl_IAutomationPropertiesStatics2 {
+      public abi::NotImpl_IAutomationPropertiesStatics2,
+      public abi::NotImpl_IAutomationPropertiesStatics5 {
 public:
     const wchar_t* RuntimeClassName() const override {
         return L"Windows.UI.Xaml.Automation.AutomationProperties";
@@ -794,6 +803,9 @@ public:
         OPENXAML_QI_ARM(
             ::openxaml::iid::Windows_UI_Xaml_Automation_IAutomationPropertiesStatics2,
             wuxa::IAutomationPropertiesStatics2)
+        OPENXAML_QI_ARM(
+            ::openxaml::iid::Windows_UI_Xaml_Automation_IAutomationPropertiesStatics5,
+            wuxa::IAutomationPropertiesStatics5)
         OPENXAML_QI_ARM(::openxaml::iid::IActivationFactory, IActivationFactory)
         OPENXAML_QI_ARM(IID_IUnknown, IActivationFactory)
         OPENXAML_QI_ARM(::openxaml::iid::IInspectable, IActivationFactory)
@@ -820,6 +832,7 @@ public:
     OPENXAML_AUTOMATION_STRING(ItemStatus, 4)
     OPENXAML_AUTOMATION_STRING(ItemType, 5)
     OPENXAML_AUTOMATION_STRING(Name, 6)
+    OPENXAML_AUTOMATION_STRING(FullDescription, 7)
 #undef OPENXAML_AUTOMATION_STRING
 
 #define OPENXAML_NULL_AUTOMATION_PROPERTY(name)                        \
@@ -934,15 +947,25 @@ public:
     HRESULT STDMETHODCALLTYPE ActivateInstance(IInspectable**) override {
         return E_NOTIMPL;
     }
-    HRESULT STDMETHODCALLTYPE GetToolTip(wux::IDependencyObject*,
-                                         IInspectable** value) override {
+    HRESULT STDMETHODCALLTYPE get_ToolTipProperty(wux::IDependencyProperty** value) override {
         if (!value) return E_POINTER;
-        *value = nullptr;
+        *value = ToolTipProperty();
+        (*value)->AddRef();
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE SetToolTip(wux::IDependencyObject*,
-                                         IInspectable*) override {
-        return S_OK;
+    HRESULT STDMETHODCALLTYPE GetToolTip(wux::IDependencyObject* target,
+                                         IInspectable** value) override {
+        return target ? target->GetValue(ToolTipProperty(), value) : E_INVALIDARG;
+    }
+    HRESULT STDMETHODCALLTYPE SetToolTip(wux::IDependencyObject* target,
+                                         IInspectable* value) override {
+        return target ? target->SetValue(ToolTipProperty(), value) : E_INVALIDARG;
+    }
+private:
+    static wux::IDependencyProperty* ToolTipProperty() {
+        static auto* property = openxaml::RegisterAttachedProperty(
+            "ToolTipService", "ToolTip", {std::monostate{}, false, false});
+        return ProjectProperty(*property);
     }
 };
 
@@ -1855,6 +1878,265 @@ inline constexpr GUID IID_OpenXamlSelectorStatics = {
     0x13300b06, 0xbd10, 0x4e09,
     {0xbf, 0xf7, 0x71, 0xef, 0xb8, 0xbb, 0xb4, 0x2b}};
 
+class UIElementStaticsFactory final : public ComObject,
+                                      public IActivationFactory,
+                                      public abi::NotImpl_IUIElementStatics {
+public:
+    const wchar_t* RuntimeClassName() const override { return L"Windows.UI.Xaml.UIElement"; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_IUIElementStatics, wux::IUIElementStatics)
+        OPENXAML_QI_ARM(::openxaml::iid::IActivationFactory, IActivationFactory)
+        OPENXAML_QI_ARM(IID_IUnknown, IActivationFactory)
+        OPENXAML_QI_ARM(::openxaml::iid::IInspectable, IActivationFactory)
+        *object = nullptr;
+        return TraceQueryInterfaceMiss(RuntimeClassName(), iid);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE ActivateInstance(IInspectable**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE get_VisibilityProperty(wux::IDependencyProperty** value) override {
+        if (!value) return E_POINTER;
+        *value = ProjectProperty(openxaml::Element::VisibilityProperty());
+        (*value)->AddRef();
+        return S_OK;
+    }
+};
+
+// A desktop XAML island does not have a CoreWindow. Resolve view metrics
+// from the active window on the calling UI thread, including after DPI changes.
+namespace display = ABI::Windows::Graphics::Display;
+class DisplayInformationFactory final : public ComObject,
+                                        public IActivationFactory,
+                                        public abi::NotImpl_IDisplayInformationStatics,
+                                        public abi::NotImpl_IDisplayInformation,
+                                        public abi::NotImpl_IDisplayInformation2 {
+public:
+    const wchar_t* RuntimeClassName() const override {
+        return L"Windows.Graphics.Display.DisplayInformation";
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_Graphics_Display_IDisplayInformationStatics,
+                        display::IDisplayInformationStatics)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_Graphics_Display_IDisplayInformation,
+                        display::IDisplayInformation)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_Graphics_Display_IDisplayInformation2,
+                        display::IDisplayInformation2)
+        OPENXAML_QI_ARM(::openxaml::iid::IActivationFactory, IActivationFactory)
+        OPENXAML_QI_ARM(IID_IUnknown, IActivationFactory)
+        OPENXAML_QI_ARM(::openxaml::iid::IInspectable, IActivationFactory)
+        *object = nullptr;
+        return TraceQueryInterfaceMiss(RuntimeClassName(), iid);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE ActivateInstance(IInspectable**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetForCurrentView(display::IDisplayInformation** value) override {
+        if (!value) return E_POINTER;
+        *value = static_cast<display::IDisplayInformation*>(this);
+        AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_LogicalDpi(FLOAT* value) override {
+        if (!value) return E_POINTER;
+        const UINT dpi = GetDpiForWindow(GetActiveWindow());
+        *value = static_cast<FLOAT>(dpi ? dpi : 96);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_RawPixelsPerViewPixel(DOUBLE* value) override {
+        if (!value) return E_POINTER;
+        FLOAT dpi;
+        get_LogicalDpi(&dpi);
+        *value = dpi / 96.0;
+        return S_OK;
+    }
+};
+
+class FrameworkPeerFactory final : public ComObject,
+                                   public IActivationFactory,
+                                   public abi::NotImpl_IFrameworkElementAutomationPeerStatics {
+public:
+    const wchar_t* RuntimeClassName() const override {
+        return L"Windows.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer";
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Automation_Peers_IFrameworkElementAutomationPeerStatics,
+                        wuxap::IFrameworkElementAutomationPeerStatics)
+        OPENXAML_QI_ARM(::openxaml::iid::IActivationFactory, IActivationFactory)
+        OPENXAML_QI_ARM(IID_IUnknown, IActivationFactory)
+        OPENXAML_QI_ARM(::openxaml::iid::IInspectable, IActivationFactory)
+        *object = nullptr;
+        return TraceQueryInterfaceMiss(RuntimeClassName(), iid);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE ActivateInstance(IInspectable**) override { return E_NOTIMPL; }
+    // FromElement only retrieves an existing peer. Ordinary elements have none.
+    HRESULT STDMETHODCALLTYPE FromElement(wux::IUIElement* element, wuxap::IAutomationPeer** peer) override {
+        if (!peer) return E_POINTER;
+        *peer = nullptr;
+        return element ? S_OK : E_INVALIDARG;
+    }
+};
+
+class DoubleAnimationObject final : public ComObject,
+                                    public abi::NotImpl_IDoubleAnimation,
+                                    public abi::NotImpl_ITimeline {
+public:
+    using PrimaryInterface = wuxma::IDoubleAnimation;
+    ~DoubleAnimationObject() override {
+        if (from_) from_->Release();
+        if (to_) to_->Release();
+    }
+    const wchar_t* RuntimeClassName() const override {
+        return L"Windows.UI.Xaml.Media.Animation.DoubleAnimation";
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(IID_IUnknown, PrimaryInterface)
+        OPENXAML_QI_ARM(::openxaml::iid::IInspectable, PrimaryInterface)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Media_Animation_IDoubleAnimation,
+                        PrimaryInterface)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Media_Animation_ITimeline, wuxma::ITimeline)
+        *object = nullptr;
+        return TraceQueryInterfaceMiss(RuntimeClassName(), iid);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE get_From(__FIReference_1_double** value) override { return Get(from_, value); }
+    HRESULT STDMETHODCALLTYPE get_To(__FIReference_1_double** value) override { return Get(to_, value); }
+    HRESULT STDMETHODCALLTYPE put_From(__FIReference_1_double* value) override { return Set(from_, value); }
+    HRESULT STDMETHODCALLTYPE put_To(__FIReference_1_double* value) override { return Set(to_, value); }
+private:
+    static HRESULT Get(__FIReference_1_double* field, __FIReference_1_double** value) {
+        if (!value) return E_POINTER;
+        *value = field;
+        if (field) field->AddRef();
+        return S_OK;
+    }
+    static HRESULT Set(__FIReference_1_double*& field, __FIReference_1_double* value) {
+        if (value) value->AddRef();
+        if (field) field->Release();
+        field = value;
+        return S_OK;
+    }
+    __FIReference_1_double* from_ = nullptr;
+    __FIReference_1_double* to_ = nullptr;
+};
+
+class TemplateSelectorObject final : public ComObject,
+                                     public abi::NotImpl_IDataTemplateSelector {
+public:
+    using PrimaryInterface = wuxc::IDataTemplateSelector;
+    const wchar_t* RuntimeClassName() const override {
+        return L"Windows.UI.Xaml.Controls.DataTemplateSelector";
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(IID_IUnknown, PrimaryInterface)
+        OPENXAML_QI_ARM(::openxaml::iid::IInspectable, PrimaryInterface)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_IDataTemplateSelector,
+                        PrimaryInterface)
+        *object = nullptr;
+        return E_NOINTERFACE;
+    }
+    OPENXAML_COM_BOILERPLATE()
+};
+
+// A timeline with no materialized child animations has zero duration.
+// Complete on Begin, preserving the normal Begin/Completed/Stop handshake.
+class StoryboardObject final : public ComObject,
+                               public abi::NotImpl_IStoryboard,
+                               public abi::NotImpl_ITimeline {
+public:
+    using PrimaryInterface = wuxma::IStoryboard;
+    using Handler = __FIEventHandler_1_IInspectable;
+    ~StoryboardObject() override {
+        for (auto& pair : handlers_) pair.second->Release();
+    }
+    const wchar_t* RuntimeClassName() const override {
+        return L"Windows.UI.Xaml.Media.Animation.Storyboard";
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        OPENXAML_QI_ARM(IID_IUnknown, PrimaryInterface)
+        OPENXAML_QI_ARM(::openxaml::iid::IInspectable, PrimaryInterface)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Media_Animation_IStoryboard,
+                        PrimaryInterface)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Media_Animation_ITimeline,
+                        wuxma::ITimeline)
+        *object = nullptr;
+        return TraceQueryInterfaceMiss(RuntimeClassName(), iid);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE GetCurrentState(wuxma::ClockState* value) override {
+        if (!value) return E_POINTER;
+        *value = state_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Stop() override {
+        state_ = wuxma::ClockState_Stopped;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Begin() override {
+        state_ = wuxma::ClockState_Filling;
+        auto snapshot = handlers_;
+        for (auto& entry : snapshot) entry.second->AddRef();
+        for (auto& entry : snapshot) {
+            entry.second->Invoke(static_cast<PrimaryInterface*>(this), nullptr);
+            entry.second->Release();
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE add_Completed(Handler* handler, EventRegistrationToken* token) override {
+        if (!handler || !token) return E_INVALIDARG;
+        token->value = ++next_;
+        handlers_.emplace(next_, handler);
+        handler->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE remove_Completed(EventRegistrationToken token) override {
+        auto it = handlers_.find(token.value);
+        if (it != handlers_.end()) {
+            it->second->Release();
+            handlers_.erase(it);
+        }
+        return S_OK;
+    }
+private:
+    std::map<LONGLONG, Handler*> handlers_;
+    LONGLONG next_ = 0;
+    wuxma::ClockState state_ = wuxma::ClockState_Stopped;
+};
+
+class ToggleButtonFactory final : public Factory<ToggleButtonObject>,
+                                  public wuxcp::IToggleButtonStatics {
+public:
+    ToggleButtonFactory() : Factory(L"Windows.UI.Xaml.Controls.Primitives.ToggleButton") {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        return Factory<ToggleButtonObject>::QueryInterface(iid, object);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE get_IsCheckedProperty(wux::IDependencyProperty** value) override {
+        if (!value) return E_POINTER;
+        *value = ProjectProperty(ToggleCheckedProperty());
+        (*value)->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_IsThreeStateProperty(wux::IDependencyProperty** value) override {
+        if (!value) return E_POINTER;
+        static const auto* dp = openxaml::RegisterProperty(
+            "ToggleButton", "IsThreeState", {false, false, false});
+        *value = ProjectProperty(*dp);
+        (*value)->AddRef();
+        return S_OK;
+    }
+protected:
+    HRESULT QueryStatics(REFIID iid, void** object) override {
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_Primitives_IToggleButtonStatics,
+                        wuxcp::IToggleButtonStatics)
+        return E_NOINTERFACE;
+    }
+};
+
 class SelectorStaticsFactory final
     : public ComObject,
       public IActivationFactory,
@@ -1988,6 +2270,7 @@ private:
 
         openxaml::PropertyMetadata registration;
         if (metadata) {
+            registration.changed = ProjectedCallback(metadata);
             IInspectable* default_value = nullptr;
             const HRESULT hr = metadata->get_DefaultValue(&default_value);
             if (FAILED(hr)) return hr;
@@ -3859,7 +4142,7 @@ public:
             for (const auto& root : roots) {
                 const auto candidate = root / relative;
                 if (!std::filesystem::is_regular_file(candidate)) continue;
-                auto graph = xbf::WriteObjectGraph(xbf::ReadFile(candidate));
+                auto graph = xbf::LoadObjectGraph(candidate);
                 if (!graph) return HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
                 TraceXbfGraph(relative.generic_string(), graph);
                 hr = MaterializeXbf(graph, component);
@@ -5558,6 +5841,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE Close() override {
         if (!closed_) {
+            automation_.Retire();
             closed_ = true;
             DisableHostState();
             xaml_root_->SetHostVisible(false);
@@ -5914,6 +6198,16 @@ private:
         WindowHostLease lease(binding);
         DesktopWindowXamlSourceObject* const self = lease.host;
         switch (message) {
+            case WM_GETOBJECT:
+                if (self && static_cast<LONG>(lparam) == -25 && !self->closed_) {
+                    self->automation_active_ = true;
+                    self->RefreshAutomation();
+                    return self->automation_.Provider(window, wparam, lparam);
+                }
+                break;
+            case kSelectAccessibleTab:
+                return self && self->content_native_ &&
+                    TabAutomation::Select(self->content_native_->LayoutElement(), wparam);
             case WM_SETFOCUS:
                 TraceIslandInput("OpenXaml input event=island-message name=setfocus "
                                  "island=%p host=%p host_visible=%d "
@@ -5923,13 +6217,19 @@ private:
                                  IsWindowVisible(GetParent(window)) ? 1 : 0,
                                  static_cast<unsigned long>(
                                      GetWindowLongW(GetParent(window), GWL_STYLE)));
-                if (self) self->input_manager_->OnHostFocusChanged(true);
+                if (self) {
+                    self->input_manager_->OnHostFocusChanged(true);
+                    self->RefreshAutomation();
+                }
                 return 0;
             case WM_KILLFOCUS:
                 TraceIslandInput("OpenXaml input event=island-message "
                                  "name=killfocus island=%p\n",
                                  static_cast<void*>(window));
-                if (self) self->input_manager_->OnHostFocusChanged(false);
+                if (self) {
+                    self->input_manager_->OnHostFocusChanged(false);
+                    self->RefreshAutomation();
+                }
                 return 0;
             case WM_KEYDOWN:
             case WM_KEYUP:
@@ -5981,6 +6281,7 @@ private:
             case WM_CANCELMODE:
                 if (self) self->input_manager_->OnHostPointerCanceled();
                 break;
+            case WM_DPICHANGED_AFTERPARENT:
             case WM_SIZE:
                 if (self) self->OnSize();
                 return 0;
@@ -6008,7 +6309,10 @@ private:
             case WM_NCDESTROY:
                 SetWindowLongPtrW(window, GWLP_USERDATA, 0);
                 if (binding) binding->Retire(self);
-                if (self) self->OnWindowDestroyed(window, binding);
+                if (self) {
+                    self->automation_.Retire();
+                    self->OnWindowDestroyed(window, binding);
+                }
                 delete binding;
                 break;
         }
@@ -6686,6 +6990,18 @@ private:
         }
     }
 
+    void RefreshAutomation() {
+        if (!automation_active_ || !child_ || closed_) return;
+        IInspectable* focused = nullptr;
+        if (GetFocus() == child_) focus_scope_->CopyFocusedInspectable(&focused);
+        IOpenXamlNative* native = nullptr;
+        if (focused) focused->QueryInterface(IID_IOpenXamlNative, reinterpret_cast<void**>(&native));
+        automation_.Refresh(child_, content_native_ ? content_native_->LayoutElement() : nullptr,
+                            native ? native->LayoutElement() : nullptr);
+        if (native) native->Release();
+        if (focused) focused->Release();
+    }
+
     void RebuildFrame(bool layout, bool content_transaction, const char* reason) {
         if (!child_) return;
         HWND const window = child_;
@@ -6710,9 +7026,14 @@ private:
 
         bool layout_failed = false;
         if (native) {
-            if (layout && FAILED(native->PerformLayout(
-                static_cast<double>(client.right - client.left),
-                static_cast<double>(client.bottom - client.top)))) {
+            // The island HWND has a physical pixel extent. XAML measures in
+            // DIPs and the renderer scales the resulting root visual once.
+            const UINT dpi = GetDpiForWindow(window);
+            const double scale = dpi ? dpi / 96.0 : 1.0;
+            auto* root = native->LayoutElement();
+            if (root->dpi_scale_x != scale) layout = true;
+            root->dpi_scale_x = root->dpi_scale_y = scale;
+            if (layout && FAILED(native->PerformLayout(size.width / scale, size.height / scale))) {
                 TraceRuntime("OpenXaml: desktop island layout failed\n");
                 layout_failed = true;
             }
@@ -6724,6 +7045,8 @@ private:
                 return;
             }
         }
+
+        if (!layout_failed) RefreshAutomation();
 
         if (!layout_failed && presentation_mode_ != PresentationMode::Cpu &&
             dcomp_backend_) {
@@ -6905,6 +7228,8 @@ private:
     std::shared_ptr<HostState> host_state_;
     std::shared_ptr<openxaml::RenderInvalidationSink> invalidation_sink_;
     std::shared_ptr<IslandInputManager> input_manager_;
+    TabAutomation automation_;
+    bool automation_active_ = false;
     std::shared_ptr<XamlFocusScope> focus_scope_;
     XamlRootObject* xaml_root_ = nullptr;
     PresentationMode presentation_mode_ = PresentationMode::Cpu;
@@ -7350,8 +7675,9 @@ public:
                                              IInspectable** inner_interface,
                                              ResultInterface** value) override {
         if (!inner_interface || !value) return E_POINTER;
-        (void)base_interface;
         auto* instance = new Object();
+        if constexpr (std::is_base_of_v<XamlElement, Object>)
+            instance->SetCompositionOwner(base_interface);
         auto* projected = static_cast<ResultInterface*>(instance);
         projected->AddRef();
         *inner_interface = static_cast<IInspectable*>(projected);
@@ -7592,8 +7918,10 @@ ContentControlFactory() {
                 ::openxaml::iid::Windows_UI_Xaml_Controls_IContentControlFactory);
     return factory;
 }
-Factory<DataTemplateObject>& DataTemplateFactory() {
-    static Factory<DataTemplateObject> factory(L"Windows.UI.Xaml.DataTemplate");
+auto& DataTemplateFactory() {
+    static constexpr GUID iid = {0x51ed9d7e,0x2b53,0x475b,{0x9c,0x88,0x0c,0x18,0x32,0xc8,0x35,0x1a}};
+    static ComposableFactory<DataTemplateObject, wux::IDataTemplateFactory,
+                             wux::IDataTemplate> factory(L"Windows.UI.Xaml.DataTemplate", iid);
     return factory;
 }
 // ResourceDictionary is composable, and Terminal reaches that: Tab builds a
@@ -7662,11 +7990,43 @@ Factory<PopupObject>& PopupFactory() {
     static Factory<PopupObject> factory(L"Windows.UI.Xaml.Controls.Primitives.Popup");
     return factory;
 }
-Factory<ButtonObject>& ButtonFactory() {
-    static Factory<ButtonObject> factory(L"Windows.UI.Xaml.Controls.Button"); return factory;
+auto& ButtonFactory() {
+    static ComposableFactory<ButtonObject, wuxc::IButtonFactory, wuxc::IButton> factory(
+        L"Windows.UI.Xaml.Controls.Button",
+        ::openxaml::iid::Windows_UI_Xaml_Controls_IButtonFactory);
+    return factory;
 }
-Factory<TextBoxObject>& TextBoxFactory() {
-    static Factory<TextBoxObject> factory(L"Windows.UI.Xaml.Controls.TextBox"); return factory;
+class TextBoxActivationFactory final : public Factory<TextBoxObject>,
+                                       public ::openxaml::abi::NotImpl_ITextBoxStatics,
+                                       public wuxc::ITextBoxFactory {
+public:
+    TextBoxActivationFactory() : Factory(L"Windows.UI.Xaml.Controls.TextBox") {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        return Factory<TextBoxObject>::QueryInterface(iid, object);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE CreateInstance(IInspectable*, IInspectable** inner,
+                                             wuxc::ITextBox** value) override {
+        return CreateComposableObject<TextBoxObject>(inner, value);
+    }
+    HRESULT STDMETHODCALLTYPE get_TextProperty(wux::IDependencyProperty** value) override {
+        if (!value) return E_POINTER;
+        *value = ProjectProperty(openxaml::TextBox::TextProperty());
+        (*value)->AddRef();
+        return S_OK;
+    }
+protected:
+    HRESULT QueryStatics(REFIID iid, void** object) override {
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_ITextBoxFactory,
+                        wuxc::ITextBoxFactory)
+        OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_ITextBoxStatics,
+                        wuxc::ITextBoxStatics)
+        return E_NOINTERFACE;
+    }
+};
+TextBoxActivationFactory& TextBoxFactory() {
+    static TextBoxActivationFactory factory;
+    return factory;
 }
 Factory<AutoSuggestBoxObject>& AutoSuggestBoxFactory() {
     static Factory<AutoSuggestBoxObject> factory(
@@ -7864,9 +8224,9 @@ PropertyMetadataFactory& ThePropertyMetadataFactory() {
 // system font directory; this one is told, because the metrics are a build
 // artefact of phase 3 rather than something installed on the machine.
 //
-// Loaded once, on the first activation. A TextBlock with no metrics behind it
-// fails when it measures, naming the family it could not find, which is a
-// better failure than refusing to load the DLL at all.
+// Loaded once, on the first activation of a text-bearing type. Merely asking
+// this DLL for its metadata provider must not create DirectWrite factories or
+// inspect host font configuration.
 void EnsureFontMetrics() {
     static const bool runtime_provider = [] {
         std::string diagnostic;
@@ -7892,6 +8252,16 @@ void EnsureFontMetrics() {
 
 IActivationFactory* FactoryFor(const wchar_t* name) {
     if (!name) return nullptr;
+    // This is the first Microsoft.UI.Xaml class requested by unpackaged
+    // desktop applications. Keep it at the front so metadata-provider
+    // activation does not linearly compare every control class name.
+    if (wcscmp(name,
+               L"Microsoft.UI.Xaml.XamlTypeInfo.XamlControlsXamlMetaDataProvider") == 0)
+        return &XamlControlsMetadataProviderFactory();
+    if (wcscmp(name, L"Windows.Graphics.Display.DisplayInformation") == 0) {
+        static DisplayInformationFactory information;
+        return &information;
+    }
     if (wcscmp(name, L"Windows.Foundation.Collections.ValueSet") == 0)
         return &ValueSetFactory();
     if (wcscmp(name, L"Windows.UI.ViewManagement.AccessibilitySettings") == 0)
@@ -7939,12 +8309,18 @@ IActivationFactory* FactoryFor(const wchar_t* name) {
     if (wcscmp(name, L"Windows.UI.Xaml.Controls.Image") == 0) return &ImageFactory();
     if (wcscmp(name, L"Windows.UI.Xaml.Shapes.Path") == 0) return &PathFactory();
     if (wcscmp(name, L"Windows.UI.Xaml.Controls.PathIcon") == 0) return &PathIconFactory();
-    if (wcscmp(name, L"Windows.UI.Xaml.Controls.TextBlock") == 0)
+    if (wcscmp(name, L"Windows.UI.Xaml.Controls.TextBlock") == 0) {
+        EnsureFontMetrics();
         return &TextBlockFactory();
-    if (wcscmp(name, L"Windows.UI.Xaml.Documents.Run") == 0)
+    }
+    if (wcscmp(name, L"Windows.UI.Xaml.Documents.Run") == 0) {
+        EnsureFontMetrics();
         return &RunFactory();
-    if (wcscmp(name, L"Windows.UI.Xaml.Documents.LineBreak") == 0)
+    }
+    if (wcscmp(name, L"Windows.UI.Xaml.Documents.LineBreak") == 0) {
+        EnsureFontMetrics();
         return &LineBreakFactory();
+    }
     if (wcscmp(name, L"Windows.UI.Xaml.Data.PropertyChangedEventArgs") == 0)
         return &PropertyChangedEventArgsFactory();
     if (wcscmp(name, L"Windows.UI.Xaml.Controls.ContentControl") == 0)
@@ -7967,10 +8343,16 @@ IActivationFactory* FactoryFor(const wchar_t* name) {
         return &TheNavigationViewItemHeaderFactory();
     if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.BreadcrumbBar") == 0)
         return &TheBreadcrumbBarFactory();
-    if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.TabViewItem") == 0)
+    // Both controls construct TextBlocks directly, even when the host never
+    // activates the TextBlock factory. Their layout still needs a text provider.
+    if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.TabViewItem") == 0) {
+        EnsureFontMetrics();
         return &TheTabViewItemFactory();
-    if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.SplitButton") == 0)
+    }
+    if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.SplitButton") == 0) {
+        EnsureFontMetrics();
         return &TheSplitButtonFactory();
+    }
     if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.CommandBarFlyout") == 0)
         return &TheCommandBarFlyoutFactory();
     if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.ProgressRing") == 0)
@@ -8019,6 +8401,24 @@ IActivationFactory* FactoryFor(const wchar_t* name) {
         return &BitmapIconSourceFactory();
     if (wcscmp(name, L"Windows.UI.Xaml.Controls.IconSourceElement") == 0)
         return &IconSourceElementFactory();
+    if (wcscmp(name, L"Windows.UI.Xaml.Controls.Primitives.ToggleButton") == 0) {
+        static ToggleButtonFactory toggle;
+        return &toggle;
+    }
+    if (wcscmp(name, L"Windows.UI.Xaml.Controls.HyperlinkButton") == 0) {
+        static Factory<HyperlinkButtonObject> factory(L"Windows.UI.Xaml.Controls.HyperlinkButton");
+        return &factory;
+    }
+    if (wcscmp(name, L"Windows.UI.Xaml.Controls.Flyout") == 0) {
+        static ComposableFactory<FlyoutObject, wuxc::IFlyoutFactory, wuxc::IFlyout> factory(
+            L"Windows.UI.Xaml.Controls.Flyout",
+            ::openxaml::iid::Windows_UI_Xaml_Controls_IFlyoutFactory);
+        return &factory;
+    }
+    if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.ColorPicker") == 0) {
+        static Factory<ColorPickerObject> factory(L"Microsoft.UI.Xaml.Controls.ColorPicker");
+        return &factory;
+    }
     if (wcscmp(name, L"Windows.UI.Xaml.Controls.Button") == 0) return &ButtonFactory();
     if (wcscmp(name, L"Windows.UI.Xaml.Controls.AppBarButton") == 0)
         return &TheAppBarButtonFactory();
@@ -8032,8 +8432,14 @@ IActivationFactory* FactoryFor(const wchar_t* name) {
     if (wcscmp(name, L"Windows.UI.Xaml.Controls.Primitives.ScrollBar") == 0)
         return &ScrollBarFactory();
     if (wcscmp(name, L"Windows.UI.Xaml.Controls.ScrollViewer") == 0) return &ScrollViewerFactory();
-    if (wcscmp(name, L"Windows.UI.Xaml.Controls.FontIcon") == 0) return &FontIconFactory();
-    if (wcscmp(name, L"Windows.UI.Xaml.Controls.SymbolIcon") == 0) return &SymbolIconFactory();
+    if (wcscmp(name, L"Windows.UI.Xaml.Controls.FontIcon") == 0) {
+        EnsureFontMetrics();
+        return &FontIconFactory();
+    }
+    if (wcscmp(name, L"Windows.UI.Xaml.Controls.SymbolIcon") == 0) {
+        EnsureFontMetrics();
+        return &SymbolIconFactory();
+    }
     if (wcscmp(name, L"Windows.UI.Xaml.Shapes.Rectangle") == 0) return &RectangleFactory();
     if (wcscmp(name, L"Windows.UI.Xaml.Setter") == 0) return &SetterFactory();
     if (wcscmp(name, L"Windows.UI.Xaml.VisualState") == 0)
@@ -8044,6 +8450,37 @@ IActivationFactory* FactoryFor(const wchar_t* name) {
         return &TheFontFamilyFactory();
     if (wcscmp(name, L"Windows.UI.Xaml.Media.ImageBrush") == 0)
         return &ImageBrushFactory();
+    if (wcscmp(name, L"Windows.UI.Xaml.Controls.DataTemplateSelector") == 0) {
+        static ComposableFactory<TemplateSelectorObject, wuxc::IDataTemplateSelectorFactory,
+                                 wuxc::IDataTemplateSelector> selector(
+            L"Windows.UI.Xaml.Controls.DataTemplateSelector",
+            ::openxaml::iid::Windows_UI_Xaml_Controls_IDataTemplateSelectorFactory);
+        return &selector;
+    }
+    if (wcscmp(name, L"Windows.UI.Xaml.UIElement") == 0) {
+        static UIElementStaticsFactory element;
+        return &element;
+    }
+    if (wcscmp(name, L"Windows.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer") == 0) {
+        static FrameworkPeerFactory peer;
+        return &peer;
+    }
+    if (wcscmp(name, L"Windows.UI.Xaml.Media.Animation.DoubleAnimation") == 0) {
+        static Factory<DoubleAnimationObject> animation(L"Windows.UI.Xaml.Media.Animation.DoubleAnimation");
+        return &animation;
+    }
+    if (wcscmp(name, L"Windows.UI.Xaml.Media.Animation.Storyboard") == 0) {
+        static Factory<StoryboardObject> storyboard(L"Windows.UI.Xaml.Media.Animation.Storyboard");
+        return &storyboard;
+    }
+    if (wcscmp(name, L"Windows.UI.Xaml.Media.RectangleGeometry") == 0) {
+        static Factory<RectangleGeometryObject> rectangle(L"Windows.UI.Xaml.Media.RectangleGeometry");
+        return &rectangle;
+    }
+    if (wcscmp(name, L"Windows.UI.Xaml.Media.TranslateTransform") == 0) {
+        static Factory<TranslateTransformObject> translation(L"Windows.UI.Xaml.Media.TranslateTransform");
+        return &translation;
+    }
     if (wcscmp(name, L"Windows.UI.Xaml.Media.ScaleTransform") == 0)
         return &ScaleTransformFactory();
     if (wcscmp(name, L"Windows.UI.Xaml.Media.SolidColorBrush") == 0)
@@ -8062,9 +8499,6 @@ IActivationFactory* FactoryFor(const wchar_t* name) {
         return &TheGridLengthHelperFactory();
     if (wcscmp(name, L"Windows.UI.Xaml.Application") == 0)
         return &TheApplicationFactory();
-    if (wcscmp(name,
-               L"Microsoft.UI.Xaml.XamlTypeInfo.XamlControlsXamlMetaDataProvider") == 0)
-        return &XamlControlsMetadataProviderFactory();
     if (wcscmp(name, L"Windows.System.DispatcherQueue") == 0)
         return &TheDispatcherQueueFactory();
     if (wcscmp(name, L"Windows.Foundation.Uri") == 0)
@@ -8401,7 +8835,22 @@ HRESULT SetSingleChild(IInspectable* parent, IInspectable* child,
         items->Release();
         return hr;
     }
-    if (property == "Windows.UI.Xaml.Controls.ToolTipService.ToolTip") return S_OK;
+    if (property == "Windows.UI.Xaml.Controls.ToolTipService.ToolTip") {
+        wux::IDependencyObject* target = nullptr;
+        HRESULT hr = Query(parent, ::openxaml::iid::Windows_UI_Xaml_IDependencyObject, &target);
+        if (FAILED(hr)) return hr;
+        hr = TheToolTipServiceFactory().SetToolTip(target, child);
+        target->Release();
+        return hr;
+    }
+    if (property == "Windows.UI.Xaml.Controls.ListViewBase.Footer") {
+        wuxc::IListViewBase2* list = nullptr;
+        HRESULT hr = Query(parent, ::openxaml::iid::Windows_UI_Xaml_Controls_IListViewBase2, &list);
+        if (FAILED(hr)) return hr;
+        hr = list->put_Footer(child);
+        list->Release();
+        return hr;
+    }
     if (property == "Windows.UI.Xaml.UIElement.ContextFlyout") {
         wux::IUIElement4* element = nullptr;
         HRESULT hr = Query(parent, ::openxaml::iid::Windows_UI_Xaml_IUIElement4,
@@ -8414,6 +8863,17 @@ HRESULT SetSingleChild(IInspectable* parent, IInspectable* child,
         if (SUCCEEDED(hr)) hr = element->put_ContextFlyout(flyout);
         if (flyout) flyout->Release();
         element->Release();
+        return hr;
+    }
+    if (property == "Windows.UI.Xaml.Controls.Flyout.Content") {
+        wuxc::IFlyout* flyout = nullptr;
+        HRESULT hr = Query(parent, ::openxaml::iid::Windows_UI_Xaml_Controls_IFlyout, &flyout);
+        if (FAILED(hr)) return hr;
+        wux::IUIElement* content = nullptr;
+        hr = Query(child, ::openxaml::iid::Windows_UI_Xaml_IUIElement, &content);
+        if (SUCCEEDED(hr)) hr = flyout->put_Content(content);
+        if (content) content->Release();
+        flyout->Release();
         return hr;
     }
     if (property == "Windows.UI.Xaml.Controls.Button.Flyout") {
@@ -8592,6 +9052,28 @@ HRESULT SetSingleChild(IInspectable* parent, IInspectable* child,
         if (SUCCEEDED(hr)) hr = framework->put_Resources(dictionary);
         if (dictionary) dictionary->Release();
         framework->Release();
+        return hr;
+    }
+    if (property == "Windows.UI.Xaml.UIElement.Clip") {
+        wux::IUIElement* element = nullptr;
+        HRESULT hr = Query(parent, ::openxaml::iid::Windows_UI_Xaml_IUIElement, &element);
+        if (FAILED(hr)) return hr;
+        wuxm::IRectangleGeometry* clip = nullptr;
+        hr = Query(child, ::openxaml::iid::Windows_UI_Xaml_Media_IRectangleGeometry, &clip);
+        if (SUCCEEDED(hr)) hr = element->put_Clip(clip);
+        if (clip) clip->Release();
+        element->Release();
+        return hr;
+    }
+    if (property == "Windows.UI.Xaml.UIElement.RenderTransform") {
+        wux::IUIElement* element = nullptr;
+        HRESULT hr = Query(parent, ::openxaml::iid::Windows_UI_Xaml_IUIElement, &element);
+        if (FAILED(hr)) return hr;
+        wuxm::ITransform* transform = nullptr;
+        hr = Query(child, ::openxaml::iid::Windows_UI_Xaml_Media_ITransform, &transform);
+        if (SUCCEEDED(hr)) hr = element->put_RenderTransform(transform);
+        if (transform) transform->Release();
+        element->Release();
         return hr;
     }
     if (property == "Windows.UI.Xaml.Controls.Border.Child") {
@@ -8913,12 +9395,13 @@ HRESULT InstallXbfVisualStates(IInspectable* parent,
         auto manager = std::make_unique<openxaml::VisualStateManager>(
             *owner, *native_names);
 
+        size_t anonymous = 0;
         for (const xbf::Value& group_value : collection->items) {
             if (group_value.kind != xbf::Value::Kind::Object ||
                 !group_value.object)
                 continue;
-            const std::string group_name = XbfObjectName(group_value.object);
-            if (group_name.empty()) continue;
+            std::string group_name = XbfObjectName(group_value.object);
+            if (group_name.empty()) group_name = "#group" + std::to_string(++anonymous);
             openxaml::VisualStateGroup group(group_name);
             const auto* states = XbfCollection(
                 group_value.object,
@@ -8932,6 +9415,21 @@ HRESULT InstallXbfVisualStates(IInspectable* parent,
                 openxaml::VisualState state;
                 state.name = XbfObjectName(state_value.object);
                 if (state.name.empty()) continue;
+                if (const auto* triggers = XbfCollection(state_value.object,
+                        "Windows.UI.Xaml.VisualState.StateTriggers")) {
+                    for (const auto& trigger : *triggers) {
+                        if (!trigger.object || trigger.object->type != "Windows.UI.Xaml.AdaptiveTrigger")
+                            continue;
+                        const auto minimum = [&](const char* property) {
+                            const auto* v = XbfProperty(trigger.object, property);
+                            return v && v->kind == xbf::Value::Kind::Constant
+                                ? ConstantNumber(v->constant) : 0.;
+                        };
+                        state.min_window_sizes.emplace_back(
+                            minimum("Windows.UI.Xaml.AdaptiveTrigger.MinWindowWidth"),
+                            minimum("Windows.UI.Xaml.AdaptiveTrigger.MinWindowHeight"));
+                    }
+                }
                 const auto* setters = XbfCollection(
                     state_value.object,
                     "Windows.UI.Xaml.VisualState.Setters");
@@ -8993,6 +9491,20 @@ HRESULT InstallXbfVisualStates(IInspectable* parent,
                             if (!setter.property ||
                                 !XbfPropertyValue(*assigned, setter.value))
                                 continue;
+                            if (property_name == "Orientation" &&
+                                std::holds_alternative<std::string>(setter.value)) {
+                                const auto& text = std::get<std::string>(setter.value);
+                                if (text != "Vertical" && text != "Horizontal") continue;
+                                setter.value = static_cast<int>(text == "Vertical"
+                                    ? openxaml::Orientation::Vertical : openxaml::Orientation::Horizontal);
+                            }
+                            if (property_name == "Visibility" &&
+                                std::holds_alternative<std::string>(setter.value)) {
+                                const auto& text = std::get<std::string>(setter.value);
+                                if (text != "Collapsed" && text != "Visible") continue;
+                                setter.value = static_cast<int>(text == "Collapsed"
+                                    ? openxaml::Visibility::Collapsed : openxaml::Visibility::Visible);
+                            }
                         }
                         state.setters.push_back(std::move(setter));
                     }
@@ -9015,6 +9527,11 @@ HRESULT ApplyCollection(const std::string& property, const xbf::Value& value,
                         wuxmk::IComponentConnector* binding_connector,
                         IOpenXamlNameScope* name_scope) {
     if (!value.object) return E_INVALIDARG;
+    // Inline AdaptiveTrigger thresholds are consumed by InstallXbfVisualStates.
+    if (property == "Windows.UI.Xaml.VisualState.StateTriggers" &&
+        std::all_of(value.object->items.begin(), value.object->items.end(), [](const auto& item) {
+            return item.object && item.object->type == "Windows.UI.Xaml.AdaptiveTrigger";
+        })) return S_OK;
     if (property == "Windows.UI.Xaml.Controls.Frame.ContentTransitions" ||
         property == "Windows.UI.Xaml.VisualStateGroup.Transitions")
         return S_OK;
@@ -9095,6 +9612,10 @@ HRESULT ApplyCollection(const std::string& property, const xbf::Value& value,
             // currently stores TextBlock's flattened text rather than the
             // public InlineCollection; retaining that projection comes with
             // the documents layer.
+            hr = S_OK;
+        } else if (property == "Windows.UI.Xaml.Media.Animation.Storyboard.Children") {
+            // Generated bindings retain their target, even on a renderer that
+            // does not run dependent animations.
             hr = S_OK;
         } else if (property == "Windows.UI.Xaml.UIElement.Lights") {
             // Lights are retained by the generated component connector.  The
@@ -9201,6 +9722,53 @@ HRESULT ApplyConstantProperty(const std::string& property, const xbf::Constant& 
             return hr;
         };
 
+        const auto* tooltip = resource("[using:Windows.UI.Xaml.Controls]ToolTipService.ToolTip");
+        if (!tooltip) tooltip = resource("ToolTipService.ToolTip");
+        if (tooltip) {
+            wux::IDependencyObject* target = nullptr;
+            if (SUCCEEDED(Query(object, ::openxaml::iid::Windows_UI_Xaml_IDependencyObject, &target))) {
+                IInspectable* text = nullptr;
+                HRESULT hr = boxed_string(*tooltip, &text);
+                if (SUCCEEDED(hr)) hr = TheToolTipServiceFactory().SetToolTip(target, text);
+                if (text) text->Release();
+                target->Release();
+                if (FAILED(hr)) return hr;
+            }
+        }
+
+        if (resource("Title") || resource("PrimaryButtonText") ||
+            resource("SecondaryButtonText") || resource("CloseButtonText")) {
+            wuxc::IContentDialog* dialog = nullptr;
+            if (SUCCEEDED(Query(object, ::openxaml::iid::Windows_UI_Xaml_Controls_IContentDialog,
+                                &dialog))) {
+                HRESULT hr = S_OK;
+                if (const auto* title = resource("Title")) {
+                    IInspectable* boxed = nullptr;
+                    hr = boxed_string(*title, &boxed);
+                    if (SUCCEEDED(hr)) hr = dialog->put_Title(boxed);
+                    if (boxed) boxed->Release();
+                }
+                const auto button = [&](const char* name, auto* target, auto setter) {
+                    const auto* label = resource(name);
+                    if (!label || FAILED(hr)) return;
+                    HSTRING string = nullptr;
+                    hr = HStringFromUtf8(*label, &string);
+                    if (SUCCEEDED(hr)) hr = (target->*setter)(string);
+                    WindowsDeleteString(string);
+                };
+                button("PrimaryButtonText", dialog, &wuxc::IContentDialog::put_PrimaryButtonText);
+                button("SecondaryButtonText", dialog, &wuxc::IContentDialog::put_SecondaryButtonText);
+                dialog->Release();
+                wuxc::IContentDialog2* dialog2 = nullptr;
+                if (SUCCEEDED(Query(object, ::openxaml::iid::Windows_UI_Xaml_Controls_IContentDialog2,
+                                    &dialog2))) {
+                    button("CloseButtonText", dialog2, &wuxc::IContentDialog2::put_CloseButtonText);
+                    dialog2->Release();
+                }
+                if (FAILED(hr)) return hr;
+            }
+        }
+
         if (const std::string* text_value = resource("Text")) {
             wuxc::ITextBlock* text = nullptr;
             HRESULT hr = Query(object,
@@ -9236,6 +9804,15 @@ HRESULT ApplyConstantProperty(const std::string& property, const xbf::Constant& 
         if (SUCCEEDED(object->GetRuntimeClassName(&runtime_name)) && runtime_name) {
             owner = Utf8FromHString(runtime_name);
             WindowsDeleteString(runtime_name);
+        }
+        if (owner == "Windows.UI.Xaml.Controls.TextBox") {
+            if (const auto* hint = resource("PlaceholderText")) {
+                wuxc::ITextBox* box = nullptr;
+                if (SUCCEEDED(Query(object, ::openxaml::iid::Windows_UI_Xaml_Controls_ITextBox, &box))) {
+                    static_cast<TextBoxObject*>(box)->SetPlaceholder(*hint);
+                    box->Release();
+                }
+            }
         }
         if (owner == "Microsoft.UI.Xaml.Controls.NumberBox") {
             if (const std::string* placeholder = resource("PlaceholderText")) {
@@ -9296,7 +9873,7 @@ HRESULT ApplyConstantProperty(const std::string& property, const xbf::Constant& 
         }
         if (!owner.empty()) {
             static constexpr const char* stored_members[] = {
-                "Header", "HelpText", "Description", "ToolTipService.ToolTip"};
+                "Header", "HelpText", "Description"};
             for (const char* member : stored_members) {
                 const std::string* text_value = resource(member);
                 if (!text_value) continue;
@@ -9320,6 +9897,35 @@ HRESULT ApplyConstantProperty(const std::string& property, const xbf::Constant& 
             }
         }
         return S_OK;
+    }
+
+    if (property == "Windows.UI.Xaml.Controls.ListViewBase.IsItemClickEnabled") {
+        wuxc::IListViewBase* list = nullptr;
+        HRESULT hr = Query(object, ::openxaml::iid::Windows_UI_Xaml_Controls_IListViewBase, &list);
+        if (FAILED(hr)) return hr;
+        hr = list->put_IsItemClickEnabled(ConstantInteger(value) != 0);
+        list->Release();
+        return hr;
+    }
+
+    if (property == "Windows.UI.Xaml.Controls.ContentDialog.DefaultButton") {
+        wuxc::IContentDialog2* dialog = nullptr;
+        HRESULT hr = Query(object, ::openxaml::iid::Windows_UI_Xaml_Controls_IContentDialog2, &dialog);
+        if (FAILED(hr)) return hr;
+        hr = dialog->put_DefaultButton(static_cast<wuxc::ContentDialogButton>(ConstantInteger(value)));
+        dialog->Release();
+        return hr;
+    }
+
+    if (property == "Windows.UI.Xaml.UIElement.Visibility") {
+        wux::IUIElement* element = nullptr;
+        HRESULT hr = Query(object, ::openxaml::iid::Windows_UI_Xaml_IUIElement, &element);
+        if (FAILED(hr)) return hr;
+        const auto visibility = value.string_value == "Collapsed"
+            ? wux::Visibility_Collapsed : static_cast<wux::Visibility>(ConstantInteger(value));
+        hr = element->put_Visibility(visibility);
+        element->Release();
+        return hr;
     }
 
     if (property == "Windows.UI.Xaml.DependencyObject.Name") {
@@ -9727,7 +10333,19 @@ HRESULT BuildXbfObject(const std::shared_ptr<xbf::Object>& graph,
         }
     }
 
+    // Child visual-state setters can refer to the component root by name.
+    // Register the parent's name before descending into Content, regardless
+    // of the lexical ordering of the property map.
+    constexpr auto name_key = "Windows.UI.Xaml.DependencyObject.Name";
+    if (const auto* name = XbfProperty(graph, name_key)) {
+        hr = ApplyXbfProperty(name_key, *name, object, connector, binding_connector, name_scope);
+        if (FAILED(hr)) {
+            object->Release();
+            return hr;
+        }
+    }
     for (const auto& [property, value] : graph->properties) {
+        if (property == name_key) continue;
         hr = ApplyXbfProperty(
             property, value, object, connector, binding_connector, name_scope);
         if (FAILED(hr)) {
@@ -9749,6 +10367,10 @@ HRESULT BuildXbfObject(const std::shared_ptr<xbf::Object>& graph,
                     // resource values needed during application construction
                     // are immediately activatable dictionary and brush nodes.
                     if (value.object->type != "Windows.UI.Xaml.ResourceDictionary" &&
+                        value.object->type != "Windows.UI.Xaml.DataTemplate" &&
+                        value.object->type != "Windows.UI.Xaml.Media.Animation.Storyboard" &&
+                        value.object->type.find("TemplateSelector") == std::string::npos &&
+                        !EndsWith(value.object->type, "Converter") &&
                         value.object->type != "Windows.UI.Xaml.Media.SolidColorBrush" &&
                         value.object->type != "Windows.UI.Xaml.Media.ImageBrush" &&
                         value.object->type !=
@@ -9846,6 +10468,11 @@ HRESULT MaterializeXbf(const std::shared_ptr<xbf::Object>& graph,
     return MaterializeXbfImpl(graph, component);
 }
 
+std::wstring LocalizedXamlString(const char* key) {
+    const auto* value = ConfiguredResourceCatalog().FindAny(key);
+    return value ? WideFromUtf8(*value) : std::wstring{};
+}
+
 HRESULT ActivateXamlPage(HSTRING runtime_class, IInspectable** result) {
     if (!runtime_class || !result) return E_INVALIDARG;
     return ActivateXbfObject(Utf8FromHString(runtime_class), result);
@@ -9856,7 +10483,6 @@ extern "C" __declspec(dllexport) HRESULT WINAPI
 DllGetActivationFactory(HSTRING classid, IActivationFactory** factory) {
     if (!factory) return E_POINTER;
     *factory = nullptr;
-    EnsureFontMetrics();
 
     IActivationFactory* found = FactoryFor(WindowsGetStringRawBuffer(classid, nullptr));
     if (!found) {

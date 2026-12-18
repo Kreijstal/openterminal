@@ -78,6 +78,9 @@ const DependencyProperty* const kRenderTransformOrigin = RegisterProperty(
 const DependencyProperty* const kPanelBackground =
     RegisterProperty("Panel", "Background", {std::string(), false, false});
 
+const DependencyProperty* const kLightTheme =
+    RegisterProperty("FrameworkElement", "EffectiveLightTheme", {false, true, false});
+
 // The inherited text properties, shared between Control and TextBlock. See
 // element.h for why they are registered once rather than on each of them.
 //
@@ -87,6 +90,10 @@ const DependencyProperty* const kPanelBackground =
 // the case authored to pin it, and it has no measurement yet.
 const DependencyProperty* const kFontSize =
     RegisterProperty(kTextPropertyOwner, "FontSize", {14.0, true, true});
+// Template text weight flows through a projected header's visual tree.
+const DependencyProperty* const kTextWeight =
+    RegisterProperty(kTextPropertyOwner, "EffectiveTextWeight",
+                     {static_cast<int>(TextWeight::Normal), true, true});
 const DependencyProperty* const kFontFamily =
     RegisterProperty(kTextPropertyOwner, "FontFamily", {std::string("Segoe UI"), true, true});
 // Inherited like the other two, and the only one of them whose inheritance no
@@ -130,7 +137,9 @@ struct MinMax {
 
 Element::Element() : render_node_id_(NextRenderNodeId()) { events_.Bind(this); }
 
+const DependencyProperty& LightThemeProperty() { return *kLightTheme; }
 const DependencyProperty& FontSizeProperty() { return *kFontSize; }
+const DependencyProperty& TextWeightProperty() { return *kTextWeight; }
 const DependencyProperty& FontFamilyProperty() { return *kFontFamily; }
 const DependencyProperty& ForegroundProperty() { return *kForeground; }
 

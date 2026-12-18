@@ -240,6 +240,26 @@ private:
     ULONG references_ = 1;
 };
 
+class MetadataHandler final : public Handler<wux::IPropertyChangedCallback> {
+public:
+    wux::IDependencyObject* sender = nullptr;
+    wux::IDependencyProperty* property = nullptr;
+    IInspectable* before = nullptr;
+    IInspectable* after = nullptr;
+    HRESULT STDMETHODCALLTYPE Invoke(wux::IDependencyObject* owner,
+                                     wux::IDependencyPropertyChangedEventArgs* args) override {
+        ++calls;
+        sender = owner;
+        args->get_Property(&property);
+        args->get_OldValue(&before);
+        args->get_NewValue(&after);
+        if (property) property->Release();
+        if (before) before->Release();
+        if (after) after->Release();
+        return S_OK;
+    }
+};
+
 class PropertyChangedHandler final : public Handler<wux::IDependencyPropertyChangedCallback> {
 public:
     wux::IDependencyProperty* last_property = nullptr;
@@ -1515,6 +1535,26 @@ int main() {
     check(items != nullptr, "ItemsControl activation");
     if (items) items->Release();
 
+    auto* suggestions = Activate<wuxc::IItemsControl>(
+        L"Windows.UI.Xaml.Controls.AutoSuggestBox",
+        openxaml::iid::Windows_UI_Xaml_Controls_IItemsControl);
+    check(suggestions != nullptr, "AutoSuggestBox ItemsControl projection");
+    if (suggestions) {
+        IInspectable* source = BoxInt32(42);
+        IInspectable* readback = nullptr;
+        check(source && SUCCEEDED(suggestions->put_ItemsSource(source)) &&
+                  SUCCEEDED(suggestions->get_ItemsSource(&readback)) && readback == source,
+              "AutoSuggestBox retains ItemsSource identity");
+        if (source) source->Release();
+        if (readback) readback->Release();
+        readback = nullptr;
+        check(SUCCEEDED(suggestions->put_ItemsSource(nullptr)) &&
+                  SUCCEEDED(suggestions->get_ItemsSource(&readback)) && !readback,
+              "AutoSuggestBox clears ItemsSource");
+        if (readback) readback->Release();
+        suggestions->Release();
+    }
+
     auto* list = Activate<wuxc::IListViewBase>(
         L"Windows.UI.Xaml.Controls.ListView",
         openxaml::iid::Windows_UI_Xaml_Controls_IListViewBase);
@@ -1699,7 +1739,50 @@ int main() {
     auto* text_box = Activate<wuxc::ITextBox>(L"Windows.UI.Xaml.Controls.TextBox",
                                                openxaml::iid::Windows_UI_Xaml_Controls_ITextBox);
     check(text_box != nullptr, "TextBox activation");
-    if (text_box) text_box->Release();
+    if (text_box) {
+        boolean multiline = 0;
+        wux::TextWrapping wrap = wux::TextWrapping_NoWrap;
+        check(SUCCEEDED(text_box->put_AcceptsReturn(1)) &&
+                  SUCCEEDED(text_box->get_AcceptsReturn(&multiline)) && multiline &&
+                  SUCCEEDED(text_box->put_TextWrapping(wux::TextWrapping_Wrap)) &&
+                  SUCCEEDED(text_box->get_TextWrapping(&wrap)) && wrap == wux::TextWrapping_Wrap,
+              "multiline scratchpad editor");
+        HSTRING title = nullptr;
+        WindowsCreateString(L"Trial", 5, &title);
+        INT32 selected = 0;
+        check(SUCCEEDED(text_box->put_Text(title)) && SUCCEEDED(text_box->SelectAll()) &&
+                  SUCCEEDED(text_box->get_SelectionLength(&selected)) && selected == 5,
+              "TextBox selects editable text");
+        WindowsDeleteString(title);
+        text_box->Release();
+    }
+    auto* editor_factory = Statics<wuxc::ITextBoxFactory>(
+        L"Windows.UI.Xaml.Controls.TextBox",
+        openxaml::iid::Windows_UI_Xaml_Controls_ITextBoxFactory);
+    IInspectable* inner_editor = nullptr;
+    wuxc::ITextBox* composed_box = nullptr;
+    check(editor_factory && SUCCEEDED(editor_factory->CreateInstance(
+              nullptr, &inner_editor, &composed_box)) && composed_box && inner_editor,
+          "TextBox constructor used by ScratchpadContent");
+    if (composed_box) composed_box->Release();
+    if (inner_editor) inner_editor->Release();
+    if (editor_factory) editor_factory->Release();
+    auto* text_statics = Statics<wuxc::ITextBoxStatics>(
+        L"Windows.UI.Xaml.Controls.TextBox",
+        openxaml::iid::Windows_UI_Xaml_Controls_ITextBoxStatics);
+    wux::IDependencyProperty* editor_text = nullptr;
+    check(text_statics && SUCCEEDED(text_statics->get_TextProperty(&editor_text)) && editor_text,
+          "TextBox.Text dependency property for two-way bindings");
+    if (editor_text) editor_text->Release();
+    if (text_statics) text_statics->Release();
+    auto* link = Activate<wuxc::IHyperlinkButton>(L"Windows.UI.Xaml.Controls.HyperlinkButton",
+        openxaml::iid::Windows_UI_Xaml_Controls_IHyperlinkButton);
+    check(link != nullptr, "HyperlinkButton activation");
+    if (link) link->Release();
+    auto* content_flyout = Activate<wuxc::IFlyout>(L"Windows.UI.Xaml.Controls.Flyout",
+        openxaml::iid::Windows_UI_Xaml_Controls_IFlyout);
+    check(content_flyout != nullptr, "Flyout activation");
+    if (content_flyout) content_flyout->Release();
     auto* text_block = Activate<wuxc::ITextBlock>(
         L"Windows.UI.Xaml.Controls.TextBlock",
         openxaml::iid::Windows_UI_Xaml_Controls_ITextBlock);
@@ -1734,7 +1817,21 @@ int main() {
         L"Windows.UI.Xaml.Controls.ContentPresenter",
         openxaml::iid::Windows_UI_Xaml_Controls_IContentPresenter);
     check(presenter != nullptr, "ContentPresenter activation");
-    if (presenter) presenter->Release();
+    if (presenter) {
+        IInspectable* data = BoxInt32(42);
+        IInspectable* readback = nullptr;
+        check(data && SUCCEEDED(presenter->put_Content(data)) &&
+                  SUCCEEDED(presenter->get_Content(&readback)) && readback == data,
+              "ContentPresenter accepts non-visual data for a template");
+        if (readback) readback->Release();
+        if (data) data->Release();
+        readback = nullptr;
+        check(SUCCEEDED(presenter->put_Content(nullptr)) &&
+                  SUCCEEDED(presenter->get_Content(&readback)) && !readback,
+              "ContentPresenter clears template data");
+        if (readback) readback->Release();
+        presenter->Release();
+    }
     auto* image = Activate<wuxc::IImage>(L"Windows.UI.Xaml.Controls.Image",
                                          openxaml::iid::Windows_UI_Xaml_Controls_IImage);
     check(image != nullptr, "Image activation");
@@ -2102,6 +2199,53 @@ int main() {
         check(SUCCEEDED(property_statics->Register(name, kind, owner, metadata,
                                                    &width_property)) && width_property,
               "DependencyProperty.Register");
+
+        auto* tooltip_service = Statics<wuxc::IToolTipServiceStatics>(
+            L"Windows.UI.Xaml.Controls.ToolTipService",
+            openxaml::iid::Windows_UI_Xaml_Controls_IToolTipServiceStatics);
+        IInspectable* tip = nullptr;
+        check(tooltip_service && SUCCEEDED(tooltip_service->SetToolTip(store, metadata)) &&
+                  SUCCEEDED(tooltip_service->GetToolTip(store, &tip)) && tip == metadata,
+              "profile tooltip retained on its owner");
+        if (tip) tip->Release();
+        if (tooltip_service) tooltip_service->Release();
+
+        // A custom editor can receive a view model or boxed struct. Such
+        // values must retain identity after the original reference goes away.
+        wux::IPropertyMetadata* object_metadata = nullptr;
+        HSTRING object_name = nullptr;
+        WindowsCreateString(L"SmokeObject", 11, &object_name);
+        wux::IDependencyProperty* object_property = nullptr;
+        // Registered metadata lives as long as its property identity.
+        static MetadataHandler metadata_handler;
+        check(SUCCEEDED(metadata_statics->CreateWithDefaultValueAndCallback(
+                  metadata, &metadata_handler, &object_metadata)) &&
+                  object_metadata && SUCCEEDED(property_statics->Register(
+                      object_name, kind, owner, object_metadata, &object_property)) && object_property,
+              "register a projected object default");
+        if (object_metadata) object_metadata->Release();
+        if (object_property) {
+            IInspectable* read = nullptr;
+            check(SUCCEEDED(store->GetValue(object_property, &read)) && read == metadata,
+                  "projected default identity");
+            if (read) read->Release();
+            read = nullptr;
+            check(SUCCEEDED(store->SetValue(object_property, width_property)) &&
+                      SUCCEEDED(store->GetValue(object_property, &read)) && read == width_property,
+                  "projected local identity");
+            if (read) read->Release();
+            check(metadata_handler.calls == 1 && metadata_handler.sender == store &&
+                      metadata_handler.property == object_property &&
+                      metadata_handler.before == metadata && metadata_handler.after == width_property,
+                  "metadata callback retains the registered sender, property and values");
+            store->SetValue(object_property, width_property);
+            check(metadata_handler.calls == 1, "same projected identity suppresses metadata callback");
+            store->ClearValue(object_property);
+            check(metadata_handler.calls == 2 && metadata_handler.before == width_property &&
+                      metadata_handler.after == metadata, "metadata callback observes ClearValue");
+            object_property->Release();
+        }
+        WindowsDeleteString(object_name);
 
         // The same name on the same owner twice is a mistake, not a second
         // property.

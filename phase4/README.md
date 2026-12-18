@@ -4,6 +4,41 @@ Validate the complete Terminal UI, ConPTY-backed tabs, input, rendering,
 accessibility, resource loading, and multiple console clients. General Wine
 fixes should be split into upstreamable patches with regression tests.
 
+## Windows UI parity
+
+Use [the live UI checklist and test instructions](UI-TODO.md) for before-and-after
+checks of the packaged desktop app on Windows 11. The [results by check](UI-RESULTS.md)
+compare the package, local build and Microsoft reference. The [source index](UI-SOURCES.md)
+maps the corresponding Terminal actions and XAML controls to the pinned source.
+
+### Tab geometry
+
+On the same unlocked 1280 × 800 Windows 11 test desktop at 100% scaling, use
+unpackaged builds with Windows PowerShell as the default profile. Set `$ms`
+and `$open` to the two executable paths. Use a fresh output directory each run.
+Each capture uses a temporary portable copy and requires Python with Pillow
+and Windows PowerShell with UI Automation.
+
+```powershell
+foreach ($mode in 'equal', 'titleLength', 'compact') {
+    python phase4/scripts/capture_ui.py $ms "captures/ms-$mode" --microsoft --tab-layout $mode
+    python phase4/scripts/capture_ui.py $open "captures/open-$mode" --tab-layout $mode
+}
+python phase4/scripts/check_tab_layout.py captures
+```
+
+The check compares UI Automation tab rectangles and the native drag bar with
+one, two and three tabs. A selected tab may extend into adjacent controls, so
+the reported width increase comes from the drag bar's movement. Exit code 0
+means matching geometry, 1 means differences and 2 means invalid input. This
+check is independent of the behavioral checklist and does not compare pixels.
+
+The [Windows 11 tab strip results](UI-RESULTS.md#tab-strip-geometry) use the
+built-in dark theme. The development host disables the workspace button in
+the built-in themes to match Windows Terminal 1.25.3131.0. To display the
+button, set `"showWorkspacesButton": true` in the `window` section of a
+custom theme. Its width then contributes to the strip header.
+
 ## The boot frontier
 
 `scripts/boot_frontier.py` runs the phase-2 build of `WindowsTerminal.exe`

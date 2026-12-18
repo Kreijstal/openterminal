@@ -126,6 +126,30 @@ void VisualStateManager::ApplySetters(const VisualState& state) {
     }
 }
 
+void VisualStateManager::UpdateWindowSize(double width, double height) {
+    for (auto& [_, group] : groups_) {
+        const VisualState* selected = nullptr;
+        std::pair<double, double> threshold{};
+        bool adaptive = false;
+        for (const auto& entry : group.states_) {
+            for (const auto& minimum : entry.second.min_window_sizes) {
+                adaptive = true;
+                if (width >= minimum.first && height >= minimum.second &&
+                    (!selected || minimum > threshold)) {
+                    threshold = minimum;
+                    selected = &entry.second;
+                }
+            }
+        }
+        if (!adaptive || selected == group.current_) continue;
+        Clear(group);
+        if (!selected) continue;
+        group.current_ = selected;
+        ApplySetters(*selected);
+        selected->storyboard.Sample(names_, owner_, 1.0);
+    }
+}
+
 bool VisualStateManager::GoToState(const std::string& state_name, bool use_transitions) {
     (void)use_transitions;  // Transition selection needs timing, a Wave-5 concern.
     for (auto& [name, group] : groups_) {

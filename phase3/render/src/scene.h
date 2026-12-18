@@ -135,7 +135,7 @@ struct LocalText {
     std::vector<double> advances;
     Color color;
     bool wrap = false;
-    bool bold = false;
+    TextWeight weight = TextWeight::Normal;
     std::string language = "en-US";
     // The element path, carried so a backend's answer for this run -- which
     // painter drew it -- can be recorded against the sidecar's text table.

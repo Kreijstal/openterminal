@@ -155,6 +155,7 @@ void IslandInputManager::OnHostFocusChanged(bool focused) noexcept {
                      "sink=%d\n", focused ? 1 : 0, host_focused_ ? 1 : 0,
                      sink_ ? 1 : 0);
     if (host_focused_ == focused) return;
+    handled_scan_.reset();
     host_focused_ = focused;
     ReconcileFocus();
 }
@@ -178,7 +179,15 @@ IslandInputResult IslandInputManager::ForwardKeyMessage(
     event.key_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
     event.system_key = message == WM_SYSKEYDOWN || message == WM_SYSKEYUP;
     event.status = DecodeStatus(lparam);
+    handled_scan_.reset();
     const bool handled = target->OnIslandKey(event);
+    // TranslateMessage queues a character before the preview key handler
+    // gets a chance to consume an accelerator. Never send that character
+    // to the newly focused pane. Leave ordinary typing and AltGr alone.
+    if (event.key_down && handled &&
+        (GetKeyState(VK_MENU) < 0 || GetKeyState(VK_CONTROL) < 0) &&
+        GetKeyState(VK_RMENU) >= 0)
+        handled_scan_ = event.status.scan_code;
     TraceIslandInput("OpenXaml input event=key-routed vk=%u handled=%d\n",
                      static_cast<unsigned>(wparam), handled ? 1 : 0);
     return {true, handled};
@@ -208,6 +217,10 @@ IslandInputResult IslandInputManager::ForwardCharacterMessage(
     event.character = character;
     event.system_character = message == WM_SYSCHAR;
     event.status = DecodeStatus(lparam);
+    const auto consumed = handled_scan_;
+    handled_scan_.reset();
+    if (message != WM_UNICHAR && consumed && *consumed == event.status.scan_code)
+        return {true, true};
     const bool handled = target->OnIslandCharacter(event);
     TraceIslandInput("OpenXaml input event=char-routed char=%u handled=%d\n",
                      character, handled ? 1 : 0);
@@ -240,8 +253,10 @@ IslandInputResult IslandInputManager::ForwardPointerMessage(
             static_cast<std::uint32_t>(GetMessageTime())) * 1000u;
     }
     event.timestamp = timestamp;
-    event.x = static_cast<double>(point.x);
-    event.y = static_cast<double>(point.y);
+    const UINT dpi = window ? GetDpiForWindow(window) : 0;
+    const double pixels_per_dip = dpi ? dpi / 96.0 : 1.0;
+    event.x = point.x / pixels_per_dip;
+    event.y = point.y / pixels_per_dip;
 
     const UINT keys = LOWORD(wparam);
     event.left_button = (keys & MK_LBUTTON) != 0;

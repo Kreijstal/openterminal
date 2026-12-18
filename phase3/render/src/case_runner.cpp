@@ -161,7 +161,7 @@ public:
         run.baseline = request.text.baseline;
         run.advances = request.text.advances;
         run.wrap = request.text.wrap;
-        run.bold = request.text.bold;
+        run.weight = request.text.weight;
         run.language = request.text.language;
         run.path = request.text.path;
         const std::string path = run.path;

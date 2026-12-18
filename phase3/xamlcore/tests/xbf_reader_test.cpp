@@ -96,7 +96,50 @@ void DumpValue(const openxaml::xbf::Value& value, std::size_t depth) {
     std::cout << '\n';
 }
 
+bool DictionaryKeys() {
+    using namespace openxaml::xbf;
+    Document document;
+    document.metadata.types.resize(2);
+    document.metadata.types[0].full_name = "Windows.UI.Xaml.ResourceDictionary";
+    document.metadata.types[1].full_name = "Test.Converter";
+    document.substreams.resize(2);
+    const auto node = [&](int stream, NodeType kind, std::size_t offset) -> Node& {
+        auto& next = document.substreams[stream].nodes.emplace_back();
+        next.type = kind;
+        next.offset = offset;
+        return next;
+    };
+    node(0, NodeType::PushScopeCreateTypeBeginInit, 0);
+    Node& custom = node(0, NodeType::SetCustomRuntimeData, 3);
+    custom.substream = 1;
+    custom.custom_data_version = 10;
+    custom.resource_keys = {{"Width", 7}, {"Converter", 3}};
+    node(0, NodeType::EndInitPopScope, 25);
+
+    // Compiled dictionaries use unordered relative offsets. Some also emit
+    // an explicit AddToDictionaryWithKey, which must consume the value once.
+    node(1, NodeType::PushScopeCreateTypeBeginInit, 100);
+    node(1, NodeType::PushScopeCreateTypeBeginInit, 103).object.id = 1;
+    node(1, NodeType::EndInitPopScope, 106);
+    auto& width = node(1, NodeType::PushScopeCreateTypeWithConstantBeginInit, 107);
+    width.constant.kind = ConstantKind::Signed;
+    width.constant.signed_value = 248;
+    node(1, NodeType::EndInitPopScope, 115);
+    auto& add = node(1, NodeType::AddToDictionaryWithKey, 116);
+    add.constant.kind = ConstantKind::SharedString;
+    add.constant.string_value = "Width";
+    node(1, NodeType::EndInitPopScope, 120);
+    const auto graph = WriteObjectGraph(document);
+    return graph->dictionary.size() == 2 &&
+           graph->dictionary.at("Width").constant.signed_value == 248 &&
+           graph->dictionary.at("Converter").object->type == "Test.Converter";
+}
+
 int SelfTest() {
+    if (!DictionaryKeys()) {
+        std::cerr << "optimized resource dictionary lost keyed values\n";
+        return 1;
+    }
     const auto document = openxaml::xbf::Read(MinimalXbf());
     if (document.metadata.major != 2 || document.metadata.minor != 1 ||
         document.substreams.size() != 1 || document.substreams[0].nodes.size() != 1 ||
@@ -145,7 +188,7 @@ int main(int argc, char** argv) {
             if (document.substreams.empty())
                 throw std::runtime_error("XBF has no node streams: " + std::string(argv[index]));
             for (const auto& stream : document.substreams) nodes += stream.nodes.size();
-            const auto graph = openxaml::xbf::WriteObjectGraph(document);
+            const auto graph = openxaml::xbf::LoadObjectGraph(argv[index]);
             if (!graph || graph->type.empty() || openxaml::xbf::CountObjects(graph) == 0)
                 throw std::runtime_error("XBF object graph is empty: " + std::string(argv[index]));
             if (dump) DumpObject(graph, 0);

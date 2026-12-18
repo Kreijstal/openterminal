@@ -29,7 +29,7 @@ enum class VisualClipKind { None, Rectangle, Unsupported };
 // -- RenderTransform reads back non-null for one and null for the other, and
 // the render pass has to keep saying so. `Unsupported` is a transform this
 // project declines to lower rather than one it lowers badly.
-enum class VisualTransformKind { None, Identity, Rotate, Scale, Unsupported };
+enum class VisualTransformKind { None, Identity, Rotate, Scale, Translate, Unsupported };
 
 struct VisualTransform {
     VisualTransformKind kind = VisualTransformKind::None;
@@ -38,6 +38,7 @@ struct VisualTransform {
     double scale_y = 1.0;
     double center_x = 0.0;
     double center_y = 0.0;
+    Point translation{};
     std::string type;
 
     // A transform object whose authored value is the identity matrix. The
@@ -65,6 +66,13 @@ struct VisualTransform {
         result.center_x = center_x;
         result.center_y = center_y;
         result.type = "Windows.UI.Xaml.Media.ScaleTransform";
+        return result;
+    }
+    static VisualTransform Translate(double x, double y) {
+        VisualTransform result;
+        result.kind = VisualTransformKind::Translate;
+        result.translation = {x, y};
+        result.type = "Windows.UI.Xaml.Media.TranslateTransform";
         return result;
     }
     static VisualTransform Unsupported(std::string runtime_type) {

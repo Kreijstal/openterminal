@@ -78,6 +78,7 @@ struct VisualState {
     std::string name;
     std::vector<VisualStateSetter> setters;
     Storyboard storyboard;
+    std::vector<std::pair<double, double>> min_window_sizes;
 };
 
 class VisualStateGroup {
@@ -103,6 +104,7 @@ public:
         : owner_(owner), names_(names) {}
 
     void AddGroup(VisualStateGroup group);
+    void UpdateWindowSize(double width, double height);
     bool GoToState(const std::string& state_name, bool use_transitions = true);
     void SampleCurrent(const std::string& group_name, double progress);
     const VisualState* CurrentState(const std::string& group_name) const;

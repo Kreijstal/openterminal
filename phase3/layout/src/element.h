@@ -48,6 +48,7 @@ namespace openxaml {
 // with nothing in its store simply passes the ancestor's value through.
 const DependencyProperty& FontSizeProperty();
 const DependencyProperty& FontFamilyProperty();
+const DependencyProperty& TextWeightProperty();
 const DependencyProperty& ForegroundProperty();
 
 // Panel.Background: every Panel has one, which is Grid's, StackPanel's and
@@ -56,6 +57,10 @@ const DependencyProperty& ForegroundProperty();
 // a class here, but the property is registered against the owner name rather
 // than against it.
 const DependencyProperty& PanelBackgroundProperty();
+
+// Effective theme flows through visual parents. Local RequestedTheme=Default
+// clears the override, including when a subtree is reparented.
+const DependencyProperty& LightThemeProperty();
 
 // The owner shared by Control and TextBlock. Not a runtime type -- see above.
 inline constexpr const char* kTextPropertyOwner = "TextProperties";
@@ -181,6 +186,13 @@ public:
 
     // The brushes the markup set, carried for the render pass. Layout reads
     // none of them -- see brush.h.
+    bool light_theme() const { return GetBool(LightThemeProperty()); }
+    void set_light_theme(bool value) { SetValue(LightThemeProperty(), value); }
+    void reset_light_theme() { ClearValue(LightThemeProperty()); }
+    Color resolved_color(const BrushValue& brush) const {
+        return brush.ColorForTheme(brush.themed && light_theme());
+    }
+
     const BrushValue& background_brush() const { return background_brush_; }
     void set_background_brush(BrushValue value) { background_brush_ = value; }
     const BrushValue& border_brush() const { return border_brush_; }
