@@ -1,4 +1,5 @@
 #include "basic_controls.h"
+#include "settings_row.h"
 
 #include <algorithm>
 #include <cmath>
@@ -111,45 +112,135 @@ ToolTip::ToolTip() {
 // was the corpus's one Button read as a sum; L5-defaults-builtin-reachability
 // then measured the same Button empty at [20, 13] and took the sum apart.
 
+SettingsRow::SettingsRow() {
+    for (auto* text : {&header, &help, &preview, &chevron}) {
+        text->set_font_size(text == &header ? 14 : 12);
+        text->set_foreground_brush(text == &header || text == &chevron
+            ? BrushValue::Themed({255, 255, 255, 255}, {255, 26, 26, 26})
+            : BrushValue::Themed({255, 214, 214, 214}, {255, 90, 90, 90}));
+        text->set_vertical_alignment(VerticalAlignment::Center);
+    }
+    header.set_horizontal_alignment(HorizontalAlignment::Left);
+    help.set_horizontal_alignment(HorizontalAlignment::Left);
+    header.set_text_wrapping(TextWrapping::Wrap);
+    help.set_text_wrapping(TextWrapping::Wrap);
+    preview.set_text_wrapping(TextWrapping::Wrap);
+    preview.set_horizontal_alignment(HorizontalAlignment::Right);
+    divider.set_background_brush(BrushValue::Themed({255, 34, 34, 34}, {255, 230, 230, 230}));
+    chevron.set_font_family("Segoe Fluent Icons, Segoe MDL2 Assets");
+    chevron.set_horizontal_alignment(HorizontalAlignment::Center);
+}
+
+Size SettingsRow::Measure(Element* editor, Size available) {
+    const double width = std::isfinite(available.width) ? available.width : 1000;
+    const double inside = std::max(0., width - 34);
+    double trailing = 0, editor_height = 0;
+    if (expandable) {
+        chevron.set_text(expanded ? u8"\uE70E" : u8"\uE70D");
+        chevron.Measure({16, 16});
+        preview.Measure({std::min(184., inside * .45), kInfinity});
+        trailing = 62 + preview.desired_size().width;
+        if (editor && expanded) {
+            divider.Measure({width, 1});
+            editor->Measure({inside, kInfinity});
+            editor_height = editor->desired_size().height + 34;
+        }
+    } else if (editor) {
+        editor->Measure({inside, kInfinity});
+        trailing = editor->desired_size().width + 25;
+    }
+    stacked_ = !expandable && editor && inside - trailing < 160;
+    const double labels = std::max(0., inside - (stacked_ ? 0. : trailing));
+    header.Measure({labels, kInfinity});
+    help.Measure({labels, kInfinity});
+    const double text_height = header.desired_size().height +
+        (help.text().empty() ? 0. : help.desired_size().height);
+    const double side_height = expandable ? preview.desired_size().height :
+        (editor ? editor->desired_size().height : 0.);
+    header_height_ = std::max(expandable ? 66. : 64.,
+        std::max(text_height + 26., stacked_ ? 0. : side_height + 16.));
+    if (stacked_) editor_height = side_height + 12;
+    return {width, header_height_ + editor_height};
+}
+
+void SettingsRow::Arrange(Element* editor, Size size) {
+    const double inside = std::max(0., size.width - 34);
+    const double help_height = help.text().empty() ? 0. : help.desired_size().height;
+    const double height = header_height_;
+    const double text_top = std::floor((height - header.desired_size().height - help_height)/2);
+    double right = size.width - 17;
+    if (expandable) {
+        chevron.Arrange({size.width - 33, (height-16)/2, 16, 16});
+        const double preview_width = preview.desired_size().width;
+        preview.Arrange({size.width - 45 - preview_width, 0, preview_width, height});
+        right = size.width - 62 - preview_width;
+        if (editor && expanded) {
+            divider.Arrange({1, height, std::max(0., size.width - 2), 1});
+            editor->Arrange({17, height + 17, inside, editor->desired_size().height});
+        }
+    } else if (editor) {
+        const Size measured = editor->desired_size();
+        if (stacked_) {
+            editor->Arrange({17, height, inside, measured.height});
+        } else {
+            right = size.width - measured.width - 9;
+            editor->Arrange({right, (height-measured.height)/2, measured.width, measured.height});
+            right -= 16;
+        }
+    }
+    const double label_width = std::max(0., right - 17);
+    header.Arrange({17, text_top, label_width, header.desired_size().height});
+    help.Arrange({17, text_top + header.desired_size().height, label_width, help_height});
+}
+
 ComboBox::ComboBox() {
-    set_background_brush(BrushValue::Themed(
-        Color{0xff, 0x33, 0x33, 0x33}, Color{255, 242, 242, 242}));
+    set_background_brush(BrushValue::Themed({255, 63, 63, 63}, {255, 254, 254, 254}));
+    set_chrome(4, BrushValue::Themed({255, 68, 68, 68}, {255, 235, 235, 235}));
 }
 
 Size ComboBox::MeasureOverride(Size available) {
-    const Size content = ContentControl::MeasureOverride(available);
-    return {std::max(120.0, content.width + 32.0),
-            std::max(32.0, content.height)};
+    double width = 0, height = 0;
+    const double chrome = icon ? 72 : 48;
+    for (auto* child : Children()) {
+        if (child == chevron || child == icon) child->Measure({16, 16});
+        else {
+            child->Measure({std::max(0., available.width - chrome), available.height});
+            width = std::max(width, child->desired_size().width);
+            height = std::max(height, child->desired_size().height);
+        }
+    }
+    return {std::max(120., width + chrome), std::max(32., height + 8)};
 }
 
-Size ComboBox::ArrangeOverride(Size final_size) {
-    ContentControl::ArrangeOverride(
-        {std::max(0.0, final_size.width - 32.0), final_size.height});
-    return final_size;
+Size ComboBox::ArrangeOverride(Size size) {
+    for (auto* child : Children()) {
+        if (child == chevron) child->Arrange({size.width - 28, (size.height - 16)/2, 16, 16});
+        else if (child == icon) child->Arrange({12, (size.height - 16)/2, 16, 16});
+        else child->Arrange({icon ? 36. : 12., (size.height - child->desired_size().height) / 2,
+                             std::max(0., size.width - (icon ? 72 : 48)), child->desired_size().height});
+    }
+    set_visual_clip(VisualClip::Rectangle({0, 0, size.width, size.height}));
+    return size;
 }
 
-ToggleSwitch::ToggleSwitch() {
-    set_background_brush(BrushValue::Themed(
-        Color{0xff, 0x55, 0x55, 0x55}, Color{255, 184, 184, 184}));
-}
+ToggleSwitch::ToggleSwitch() = default;
 
 Size ToggleSwitch::MeasureOverride(Size available) {
-    const Size content = ContentControl::MeasureOverride(available);
-    return {std::max(40.0, content.width), std::max(20.0, content.height)};
+    if (track) track->Measure({40, 20});
+    if (thumb) thumb->Measure({12, 12});
+    if (label) label->Measure({std::max(0., available.width - 52), available.height});
+    return {label ? 52 + label->desired_size().width : 40.,
+            label ? std::max(20., label->desired_size().height) : 20.};
 }
 
-Size ToggleSwitch::ArrangeOverride(Size final_size) {
-    ContentControl::ArrangeOverride(final_size);
-    if (thumb_) {
-        constexpr double thumb_size = 16.0;
-        const double x = is_on_
-            ? std::max(2.0, final_size.width - thumb_size - 2.0)
-            : 2.0;
-        thumb_->Arrange(
-            {x, std::max(0.0, (final_size.height - thumb_size) / 2.0),
-             thumb_size, thumb_size});
-    }
-    return final_size;
+Size ToggleSwitch::ArrangeOverride(Size size) {
+    const double x = std::max(0., size.width - 40);
+    const double y = (size.height - 20) / 2;
+    if (label) label->Arrange({0, (size.height - label->desired_size().height)/2,
+                               std::max(0., x - 12), label->desired_size().height});
+    if (track) track->Arrange({x, y, 40, 20});
+    if (thumb) thumb->Arrange({x + (is_on_ ? 24 : 4), y + 4, 12, 12});
+    return size;
 }
 
 Size CheckBox::MeasureOverride(Size available) {

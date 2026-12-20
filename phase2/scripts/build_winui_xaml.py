@@ -502,6 +502,19 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def deploy_profile_icons(terminal: Path, destination: Path) -> None:
+    """Resolve the package's scale-100 resources for unpackaged ms-appx URIs."""
+    package = terminal / "src/cascadia/CascadiaPackage"
+    for folder, pattern in (("ProfileIcons", "*.scale-100.png"), ("ProfileGeneratorIcons", "*.png")):
+        sources = sorted((package / folder).glob(pattern))
+        if not sources:
+            raise RuntimeError(f"missing Terminal icon resources in {package / folder}")
+        target = destination / folder
+        target.mkdir(parents=True, exist_ok=True)
+        for source in sources:
+            shutil.copy2(source, target / source.name.replace(".scale-100.png", ".png"))
+
+
 def verify_xaml_symbols(archive: Path) -> None:
     symbols = subprocess.check_output(
         ["x86_64-w64-mingw32-nm", "-C", str(archive)],
@@ -1290,6 +1303,7 @@ def main() -> None:
             shutil.copy2(source, destination_dir / source.name)
             deployed_xbf += 1
     print(f"deployed {deployed_xbf} XBF files below {native_build}")
+    deploy_profile_icons(terminal, native_build)
 
     # PRI generation is tied to MSBuild's packaging pipeline, which this
     # source-only MinGW build intentionally does not invoke. Preserve the same

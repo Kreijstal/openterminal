@@ -27,6 +27,22 @@ python3 -B -m unittest phase4.tests.test_check_ui
 
 The checker needs Pillow and Tesseract with English data on PATH. It can run on Linux after copying both capture directories. The replay tests the captured build only. Capture again to measure a fix. Inspect flagged frames for OCR, timing, layout and focus errors. Pane failures after an invisible modal may share a cause. Isolate that case before attributing a failure to a specific subsystem.
 
+### Compare the Settings menu
+
+Capture the same Settings pages in an isolated portable copy of each application.
+The run expands Launch size, opens Campbell, navigates back and searches for the application theme.
+The Settings scenario uses the full 1280×752 application area at 96 DPI, including the
+footer. Keep the primary monitor unobstructed. A notification covering Save will
+make the footer check fail. The checker uses Pillow and exits with status 1 if any
+check is red. These checks cover geometry and visible text placement. The profile,
+theme and keybinding scenarios below verify editing and persistence.
+
+```sh
+python phase4/scripts/capture_ui.py PATH/WindowsTerminal.exe run/settings --scenario settings
+python phase4/scripts/capture_ui.py REFERENCE/WindowsTerminal.exe run/reference --scenario settings --microsoft
+python3 -B phase4/scripts/check_settings_layout.py run/reference run/settings
+```
+
 ### Additional scenarios
 
 Use an isolated Windows desktop with clipboard sharing turned off. Start with an empty clipboard.
@@ -53,8 +69,8 @@ scenario and will leave UI-28 untested.
 
 Run these in Bash on Windows with native Python on PATH. Use a fresh directory for each
 build. For the reference run add `--microsoft` to each capture command, including the loop.
-Use the unpackaged Microsoft build with its matching DLLs. The reference uses a wider
-navigation pane and a separate shortcut conflict flyout. Its profile edit needs Tab
+Use the unpackaged Microsoft build with its matching DLLs. The reference uses a separate
+shortcut conflict flyout. Its profile edit needs Tab
 before Save. Use a disposable bundle for both applications.
 
 ```bash

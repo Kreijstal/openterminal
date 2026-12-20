@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 
+#include "chrome.h"
 #include "markup.h"
 #include "text.h"
 
@@ -481,54 +482,153 @@ MuxContentControl::MuxContentControl(std::string name) : type_name_(std::move(na
                "ContentControl", "Control", kTextPropertyOwner, "FrameworkElement", "UIElement"};
 }
 
-namespace {
-constexpr double navigation_row = 38.0;
-double PaneWidth(size_t count, double width) {
-    return count > 1 ? std::min(250.0, std::max(0.0, width * .30)) : 0.0;
+Size NavigationViewItem::MeasureOverride(Size available) {
+    for (auto* child : Children()) {
+        if (child == icon) child->Measure({16, 16});
+        else if (child == badge) child->Measure({34, 16});
+        else child->Measure({std::max(0., available.width - (badge ? 96 : 56)), 36});
+    }
+    return {std::isfinite(available.width) ? available.width : 0., 36};
 }
-}  // namespace
+
+Size NavigationViewItem::ArrangeOverride(Size size) {
+    for (auto* child : Children()) {
+        if (child == icon) child->Arrange({12, (size.height - 16) / 2, 16, 16});
+        else if (child == badge) child->Arrange({size.width - 47, (size.height - 16) / 2, 33, 16});
+        else child->Arrange({44, (size.height - child->desired_size().height) / 2,
+                             std::max(0., size.width - (badge ? 96 : 56)), child->desired_size().height});
+    }
+    return size;
+}
+
+namespace {
+constexpr double navigation_row = 40;
+constexpr double navigation_header = 44;
+constexpr double navigation_footer = 56;
+}
+
+double NavigationView::PaneWidth(double width) const {
+    if (!pane_visible) return 0;
+    // Keep an icon rail when a full pane would crowd the content.
+    return std::clamp(pane_open && width >= open_length + 320 ? open_length : compact_length,
+                      0., width);
+}
+
+bool NavigationView::IsMenuEntry(Element* child) const {
+    return child != title && child != toggle && child != search && child != footer &&
+           child->visibility() != Visibility::Collapsed;
+}
+
+bool NavigationView::scroll_menu(double delta) {
+    const double limit = std::max(0., menu_extent_ - (menu_bottom_ - menu_top_));
+    const double next = std::clamp(offset_ + delta, 0., limit);
+    if (offset_ == next) return false;
+    offset_ = next;
+    InvalidateRender(true);
+    return true;
+}
+
+// Account for padding already supplied by a projected header panel.
+static double HeaderInset(const Element& title, double width) {
+    const auto* panel = dynamic_cast<const ChromedPanel*>(&title);
+    const double padding = panel ? std::min(panel->padding().left, panel->padding().right) : 0.;
+    return std::max(0., std::max(16., (width - 1000.) / 2) - padding);
+}
 
 Size NavigationView::MeasureOverride(Size available) {
     const auto children = Children();
     if (children.empty()) return {};
-    const double pane = PaneWidth(children.size(), available.width);
-    children.front()->Measure({available.width - pane, available.height});
+    const double pane = children.size() > 1 ? PaneWidth(available.width) : 0;
+    const double header = title ? navigation_header : 0;
+    const double width = available.width - pane;
+    if (title) title->Measure({std::max(0., width - 2 * HeaderInset(*title, width)), header});
+    if (toggle) toggle->Measure({48, 48});
+    if (search) search->Measure({std::max(0., pane - 32),
+        std::max(32., available.height - navigation_footer - 60)});
+    if (footer) footer->Measure({std::max(0., pane - 8), 36});
+    children.front()->Measure({width, std::max(0., available.height - header)});
     const Size body = children.front()->desired_size();
-    for (size_t i = 1; i < children.size(); ++i)
-        children[i]->Measure({std::max(0.0, pane - 16), navigation_row});
-    return {body.width + pane, std::max(body.height,
-        std::min(available.height, navigation_row * (children.size() - 1)))};
+    double height = (search ? 92 : 0) + (footer ? navigation_footer : 0);
+    for (size_t i = 1; i < children.size(); ++i) {
+        if (!IsMenuEntry(children[i])) continue;
+        children[i]->Measure({std::max(0., pane - 8), navigation_row});
+        height += navigation_row;
+    }
+    return {body.width + pane, std::max(body.height + header, std::min(available.height, height))};
 }
 
-Size NavigationView::ArrangeOverride(Size final_size) {
+Size NavigationView::ArrangeOverride(Size size) {
     const auto children = Children();
-    if (children.empty()) return final_size;
-    const double pane = PaneWidth(children.size(), final_size.width);
-    children.front()->Arrange({pane, 0.0, final_size.width - pane, final_size.height});
-    double y = 12.0;
+    if (children.empty()) return size;
+    pane_ = children.size() > 1 ? PaneWidth(size.width) : 0;
+    const double header = title ? navigation_header : 0;
+    const double width = std::max(0., size.width - pane_);
+    const double inset = title ? HeaderInset(*title, width) : 0.;
+    if (title) title->Arrange({pane_ + inset, 0, std::max(0., width - 2*inset), header});
+    children.front()->Arrange({pane_, header, width, std::max(0., size.height - header)});
+    const bool narrow = pane_ <= compact_length;
+    if (toggle) toggle->Arrange({0, 0, std::min(48., pane_), 48});
+    const double search_height = search && !narrow ? std::max(32., search->desired_size().height) : 32;
+    if (search) search->Arrange({narrow ? 4. : 16., 48, std::max(0., pane_ - (narrow ? 8 : 32)), search_height});
+    // The suggestion list is a popup. Only the search field consumes pane space.
+    menu_top_ = search ? 92 : (toggle ? 48 : 0);
+    menu_bottom_ = std::max(menu_top_, size.height - (footer ? navigation_footer : 0));
+    menu_extent_ = 0;
+    for (size_t i = 1; i < children.size(); ++i)
+        if (IsMenuEntry(children[i])) menu_extent_ += navigation_row;
+    offset_ = std::min(offset_, std::max(0., menu_extent_ - (menu_bottom_ - menu_top_)));
+    const double row_width = std::max(0., pane_ - 8);
+    double y = menu_top_ - offset_ + 2;
     for (size_t i = 1; i < children.size(); ++i) {
         auto* child = children[i];
-        if (child->visibility() == Visibility::Collapsed) continue;
-        child->Arrange({8.0, y, std::max(0.0, pane - 16), navigation_row});
+        if (!IsMenuEntry(child)) continue;
+        const double top = std::clamp(menu_top_ - y, 0., 36.);
+        const double bottom = std::clamp(menu_bottom_ - y, top, 36.);
+        child->set_visual_clip(VisualClip::Rectangle({0, top, row_width, bottom - top}));
+        child->Arrange({4, y, row_width, 36});
         y += navigation_row;
     }
-    return final_size;
+    if (footer) {
+        footer->set_visual_clip(VisualClip::Rectangle({0, 0, row_width, 36}));
+        footer->Arrange({4, menu_bottom_ + 14, row_width, 36});
+    }
+    return size;
 }
 
 NumberBox::NumberBox() : MuxContentControl("Microsoft.UI.Xaml.Controls.NumberBox") {
-    set_background_brush(BrushValue::Themed(
-        Color{0xff, 0x33, 0x33, 0x33}, Color{255, 242, 242, 242}));
+    set_background_brush(BrushValue::Themed({255, 61, 61, 61}, {255, 254, 254, 254}));
+    set_chrome(4, BrushValue::Themed({255, 66, 66, 66}, {255, 216, 216, 216}));
+    SetStyleValue(PaddingProperty(), Thickness{11, 0, 11, 0});
 }
 
 Size NumberBox::MeasureOverride(Size available) {
-    const Size content = ContentControl::MeasureOverride(available);
-    return {std::max(64.0, content.width + 24.0),
-            std::max(32.0, content.height)};
+    const auto inset = padding();
+    const double edges = inset.horizontal() + (up ? 14 : 0);
+    Size desired{64, 32};
+    for (auto* part : Children()) {
+        if (part == up || part == down) {
+            part->Measure({16, 10});
+        } else {
+            part->Measure({std::max(0., available.width - edges), available.height});
+            desired.width = std::max(desired.width, edges + part->desired_size().width);
+            desired.height = std::max(desired.height, inset.vertical() + part->desired_size().height);
+        }
+    }
+    return desired;
 }
 
-Size NumberBox::ArrangeOverride(Size final_size) {
-    ContentControl::ArrangeOverride(final_size);
-    return final_size;
+Size NumberBox::ArrangeOverride(Size size) {
+    const auto inset = padding();
+    const double width = std::max(0., size.width - inset.horizontal() - (up ? 14 : 0));
+    for (auto* part : Children()) {
+        if (part == up || part == down) {
+            part->Arrange({size.width - 22, size.height / 2 + (part == up ? -8. : -2.), 16, 10});
+        } else {
+            const Size text = part->desired_size();
+            part->Arrange({inset.left, (size.height - text.height) / 2, std::min(width, text.width), text.height});
+        }
+    }
+    return size;
 }
 
 }  // namespace openxaml

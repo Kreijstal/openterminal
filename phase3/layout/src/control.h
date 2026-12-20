@@ -61,6 +61,14 @@ public:
     static const DependencyProperty& HorizontalContentAlignmentProperty();
     static const DependencyProperty& VerticalContentAlignmentProperty();
 
+    // Uniform chrome supplied by the built-in control presenters. Unlike
+    // BorderThickness, its one-DIP outline is drawn inside the final slot.
+    void set_chrome(double radius, BrushValue outline = {}) {
+        chrome_radius_ = radius;
+        set_border_brush(std::move(outline));
+    }
+    double chrome_radius() const { return chrome_radius_; }
+
     void SetTemplate(std::shared_ptr<const ControlTemplate> value);
     const std::shared_ptr<const ControlTemplate>& templ() const { return template_; }
     bool ApplyTemplate();
@@ -81,6 +89,7 @@ protected:
     Size ArrangeOverride(Size final_size) override;
 
 private:
+    double chrome_radius_ = 0;
     std::shared_ptr<const ControlTemplate> template_;
     std::unique_ptr<Element> template_root_;
 };

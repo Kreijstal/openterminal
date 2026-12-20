@@ -50,6 +50,7 @@ struct NavigationEntry {
 
 class Frame : public ContentControl {
 public:
+    Frame() { set_horizontal_content_alignment(HorizontalAlignment::Stretch); }
     using PageFactory = std::function<std::unique_ptr<Page>(const PropertyValue&)>;
 
     std::string TypeName() const override { return "Windows.UI.Xaml.Controls.Frame"; }
@@ -209,7 +210,7 @@ OPENXAML_MUXC_CONTROL(DropDownButton, "DropDownButton");
 OPENXAML_MUXC_CONTROL(Expander, "Expander");
 OPENXAML_MUXC_CONTROL(InfoBadge, "InfoBadge");
 OPENXAML_MUXC_CONTROL(InfoBar, "InfoBar");
-OPENXAML_MUXC_CONTROL(NavigationViewItem, "NavigationViewItem");
+
 OPENXAML_MUXC_CONTROL(ProgressRing, "ProgressRing");
 OPENXAML_MUXC_CONTROL(SplitButton, "SplitButton");
 OPENXAML_MUXC_CONTROL(TeachingTip, "TeachingTip");
@@ -217,22 +218,54 @@ OPENXAML_MUXC_CONTROL(TreeView, "TreeView");
 
 #undef OPENXAML_MUXC_CONTROL
 
-// NavigationView's WinUI template always gives its content presenter the
-// available content region. Treating it as an ordinary ContentControl leaves
-// an unsized settings Grid at 0x0 because ContentControl defaults to Left/Top.
-class NavigationView : public MuxContentControl {
+class NavigationViewItem : public MuxContentControl {
 public:
-    NavigationView()
-        : MuxContentControl("Microsoft.UI.Xaml.Controls.NavigationView") {}
+    NavigationViewItem() : MuxContentControl("Microsoft.UI.Xaml.Controls.NavigationViewItem") {}
+    // Non-owning references to the projected template children.
+    Element* icon = nullptr;
+    Element* badge = nullptr;
+    BrushValue indicator;
 
 protected:
     Size MeasureOverride(Size available) override;
     Size ArrangeOverride(Size final_size) override;
 };
 
+// The first child is Content. The named presenters below also occur in
+// Children(), but do not participate in the scrolling list of menu items.
+class NavigationView : public MuxContentControl {
+public:
+    NavigationView()
+        : MuxContentControl("Microsoft.UI.Xaml.Controls.NavigationView") {}
+    Element* title = nullptr;
+    Element* toggle = nullptr;
+    Element* search = nullptr;
+    Element* footer = nullptr;
+    double open_length = 320;
+    double compact_length = 48;
+    bool pane_open = true;
+    bool pane_visible = true;
+    bool scroll_menu(double delta);
+    double menu_offset() const { return offset_; }
+    double pane_width() const { return pane_; }
+    double menu_top() const { return menu_top_; }
+    double menu_bottom() const { return menu_bottom_; }
+    double menu_extent() const { return menu_extent_; }
+
+protected:
+    Size MeasureOverride(Size available) override;
+    Size ArrangeOverride(Size final_size) override;
+private:
+    double PaneWidth(double width) const;
+    bool IsMenuEntry(Element* child) const;
+    double pane_ = 0, offset_ = 0, menu_top_ = 0, menu_bottom_ = 0, menu_extent_ = 0;
+};
+
 class NumberBox : public MuxContentControl {
 public:
     NumberBox();
+    Element* up = nullptr;
+    Element* down = nullptr;
 protected:
     Size MeasureOverride(Size available) override;
     Size ArrangeOverride(Size final_size) override;

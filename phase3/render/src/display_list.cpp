@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "advanced_controls.h"
+#include "basic_controls.h"
 #include "border.h"
 #include "canvas.h"
 #include "chrome.h"
@@ -14,6 +15,7 @@
 #include "image.h"
 #include "icon.h"
 #include "shape.h"
+#include "scroll_viewer.h"
 #include "text.h"
 
 namespace openxaml {
@@ -170,6 +172,50 @@ struct Walker {
         content.commands.push_back(LocalFillRect{local_bounds, color});
     }
 
+    // Uniform-radius control chrome stays in the retained display list. Sample
+    // the two arcs at device-pixel centers and emit one fill for the middle.
+    void RoundedFill(const Element& element, const std::string& path, Rect box,
+                     double radius, const BrushValue& brush, const Matrix3x2& transform,
+                     LocalDisplayList& content) {
+        if (box.width <= 0 || box.height <= 0 || !brush.declared) return;
+        auto fill = [&](Rect part) {
+            PaintFill(path, "background", transform.TransformRect(part), part,
+                      element, brush, content);
+        };
+        radius = std::min({radius, box.width/2, box.height/2});
+        const int rows = static_cast<int>(std::ceil(radius * element.dpi_scale_y));
+        if (rows <= 0) return fill(box);
+        const double dy = radius / rows;
+        for (int i = 0; i < rows; ++i) {
+            const double v = radius - (i + .5) * dy;
+            const double inset = radius - std::sqrt(std::max(0., radius*radius - v*v));
+            const double width = box.width - 2*inset;
+            fill({box.x + inset, box.y + i*dy, width, dy});
+            fill({box.x + inset, box.y + box.height - (i+1)*dy, width, dy});
+        }
+        fill({box.x, box.y + radius, box.width, box.height - 2*radius});
+    }
+
+    void PaintControl(const Control& control, const std::string& path, Rect box,
+                      const Matrix3x2& transform, LocalDisplayList& content) {
+        double radius = control.chrome_radius();
+        if (control.border_brush().declared && box.width >= 2 && box.height >= 2) {
+            RoundedFill(control, path, box, radius, control.border_brush(), transform, content);
+            box = {1, 1, box.width - 2, box.height - 2};
+            radius = std::max(0., radius - 1);
+        }
+        RoundedFill(control, path, box, radius, control.background_brush(), transform, content);
+        if (dynamic_cast<const NumberBox*>(&control) && box.width > 6) {
+            RoundedFill(control, path, {3, box.y + box.height, box.width - 4, 1}, 0,
+                        BrushValue::Themed({255, 153, 153, 153}, {255, 128, 128, 128}), transform, content);
+        }
+        if (const auto* item = dynamic_cast<const NavigationViewItem*>(&control);
+            item && item->indicator.declared) {
+            RoundedFill(control, path, {0, (box.height - 16)/2, 3, 16}, 1.5,
+                        item->indicator, transform, content);
+        }
+    }
+
     void PaintTab(const TabViewItem& tab, const std::string& path, Rect box,
                   const Matrix3x2& transform, LocalDisplayList& content) {
         const auto background = tab.header_background();
@@ -258,6 +304,8 @@ struct Walker {
             visual.unsupported_transform = element.visual_transform().type;
         if (element.visual_clip().kind == VisualClipKind::Rectangle)
             visual.clip = Clip::FromRect(element.visual_clip().bounds);
+        else if (dynamic_cast<const ScrollViewer*>(&element))
+            visual.clip = Clip::FromRect(visual.local_bounds);
         visual.opacity = element.opacity();
         visual.visible = element.visibility() == Visibility::Visible;
         visual.z_index = Canvas::GetZIndex(element);
@@ -358,9 +406,40 @@ struct Walker {
 
         if (const auto* tab = dynamic_cast<const TabViewItem*>(&element)) {
             PaintTab(*tab, path, local_bounds, transform_to_root, *content);
+        } else if (const auto* control = dynamic_cast<const Control*>(&element);
+                   control && control->chrome_radius() > 0) {
+            PaintControl(*control, path, local_bounds, transform_to_root, *content);
         } else {
             PaintFill(path, "background", bounds, local_bounds, element, element.background_brush(),
                       *content);
+        }
+
+        if (const auto* scroller = dynamic_cast<const ScrollViewer*>(&element);
+            scroller && scroller->vertical_scroll_mode() != ScrollMode::Disabled &&
+            scroller->vertical_scroll_bar_visibility() != ScrollBarVisibility::Hidden &&
+            scroller->extent().height > scroller->viewport().height && local_bounds.height > 32) {
+            const double scale = (local_bounds.height - 24) / scroller->extent().height;
+            RoundedFill(element, path, {local_bounds.width - 6, 12 + scale * scroller->vertical_offset(),
+                        2, std::max(4., scroller->viewport().height * scale)}, 1,
+                        BrushValue::Themed({255, 160, 160, 160}, {255, 135, 135, 135}),
+                        transform_to_root, *content);
+        }
+        if (const auto* nav = dynamic_cast<const NavigationView*>(&element)) {
+            const double bottom = nav->menu_bottom();
+            if (nav->footer) {
+                RoundedFill(element, path, {0, bottom, local_bounds.width, 1}, 0,
+                            BrushValue::Themed({255, 58, 58, 58}, {255, 231, 231, 231}),
+                            transform_to_root, *content);
+            }
+            const double top = nav->menu_top();
+            const double height = bottom - top;
+            if (height > 0 && nav->menu_extent() > height) {
+                const double scale = (height - 12) / nav->menu_extent();
+                RoundedFill(element, path, {nav->pane_width()-6, top+6+nav->menu_offset()*scale,
+                            2, height*scale}, 1,
+                            BrushValue::Themed({255, 143, 143, 143}, {255, 133, 133, 133}),
+                            transform_to_root, *content);
+            }
         }
 
         if (external_surface) {

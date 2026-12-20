@@ -21,6 +21,9 @@ constexpr int kLayoutLoopMaxCount = 5;
 bool GridIsZero(double v) { return std::abs(v) < kGridEpsilon; }
 bool GridAreClose(double a, double b) { return std::abs(a - b) < kGridEpsilon; }
 
+const DependencyProperty* const kColumnSpacing = RegisterProperty("Grid", "ColumnSpacing", {0.0, false, true});
+const DependencyProperty* const kRowSpacing = RegisterProperty("Grid", "RowSpacing", {0.0, false, true});
+
 // Attached properties are registered under their bare name and filed under the
 // dotted one, which is also how the markup writes them: the name carries its
 // owner, so it resolves on any element rather than against that element's own
@@ -39,6 +42,8 @@ const std::vector<std::string> kOwners = {"Grid", kChromePropertyOwner, "Panel",
 
 }  // namespace
 
+const DependencyProperty& Grid::ColumnSpacingProperty() { return *kColumnSpacing; }
+const DependencyProperty& Grid::RowSpacingProperty() { return *kRowSpacing; }
 const DependencyProperty& Grid::ColumnProperty() { return *kColumn; }
 const DependencyProperty& Grid::RowProperty() { return *kRow; }
 const DependencyProperty& Grid::ColumnSpanProperty() { return *kColumnSpan; }
@@ -175,11 +180,13 @@ void Grid::MeasureCell(int cell_index) {
     const double measure_width =
         cell.is_auto_u && !cell.is_star_u
             ? kInfinity
-            : GetMeasureSizeForRange(columns_, cell.column_index, cell.column_span);
+            : GetMeasureSizeForRange(columns_, cell.column_index, cell.column_span) +
+                  column_spacing() * (cell.column_span - 1);
     const double measure_height =
         cell.is_auto_v && !cell.is_star_v
             ? kInfinity
-            : GetMeasureSizeForRange(rows_, cell.row_index, cell.row_span);
+            : GetMeasureSizeForRange(rows_, cell.row_index, cell.row_span) +
+                  row_spacing() * (cell.row_span - 1);
 
     Children()[cell_index]->Measure({measure_width, measure_height});
 }
@@ -203,7 +210,7 @@ void Grid::MeasureCellsGroup(const std::vector<int>& group, Size reference_size)
                 std::min(child_desired.width, columns_[cell.column_index].user_max_size));
         } else {
             double& claim = column_spans[{cell.column_index, cell.column_span}];
-            claim = std::max(claim, child_desired.width);
+            claim = std::max(claim, child_desired.width - column_spacing() * (cell.column_span - 1));
         }
 
         if (cell.row_span == 1) {
@@ -211,7 +218,7 @@ void Grid::MeasureCellsGroup(const std::vector<int>& group, Size reference_size)
                 std::min(child_desired.height, rows_[cell.row_index].user_max_size));
         } else {
             double& claim = row_spans[{cell.row_index, cell.row_span}];
-            claim = std::max(claim, child_desired.height);
+            claim = std::max(claim, child_desired.height - row_spacing() * (cell.row_span - 1));
         }
     }
 
@@ -377,7 +384,11 @@ Size Grid::MeasureOverride(Size available) {
     // Chrome comes off the top, before any of the definition arithmetic sees
     // the constraint, and goes back on at the end. Everything in between works
     // in the Grid's inner coordinates and does not know the chrome exists.
-    const Size chrome = CombinedThickness();
+    // Reserve the gaps before resolving star sizes. A spanning child uses
+    // the gaps within its range, so only its remaining size goes to tracks.
+    Size chrome = CombinedThickness();
+    if (!column_definitions.empty()) chrome.width += column_spacing() * (column_definitions.size() - 1);
+    if (!row_definitions.empty()) chrome.height += row_spacing() * (row_definitions.size() - 1);
     available.width = std::max(0.0, available.width - chrome.width);
     available.height = std::max(0.0, available.height - chrome.height);
 
@@ -630,16 +641,18 @@ Size Grid::ArrangeOverride(Size final_size) {
         return final_size;
     }
 
-    SetFinalSize(columns_, inner.width, dpi_scale_x);
-    SetFinalSize(rows_, inner.height, dpi_scale_y);
+    const double dx = column_spacing(), dy = row_spacing();
+    SetFinalSize(columns_, std::max(0., inner.width - dx * (columns_.size() - 1)), dpi_scale_x);
+    SetFinalSize(rows_, std::max(0., inner.height - dy * (rows_.size() - 1)), dpi_scale_y);
 
     const std::vector<Element*> children = Children();
     for (size_t i = 0; i < children.size(); ++i) {
         const Cell& cell = cells_[i];
-        children[i]->Arrange({inner.x + columns_[cell.column_index].final_offset,
-                              inner.y + rows_[cell.row_index].final_offset,
-                              GetFinalSizeForRange(columns_, cell.column_index, cell.column_span),
-                              GetFinalSizeForRange(rows_, cell.row_index, cell.row_span)});
+        children[i]->Arrange({
+            inner.x + columns_[cell.column_index].final_offset + dx * cell.column_index,
+            inner.y + rows_[cell.row_index].final_offset + dy * cell.row_index,
+            GetFinalSizeForRange(columns_, cell.column_index, cell.column_span) + dx * (cell.column_span - 1),
+            GetFinalSizeForRange(rows_, cell.row_index, cell.row_span) + dy * (cell.row_span - 1)});
     }
     return final_size;
 }

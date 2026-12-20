@@ -138,62 +138,15 @@ def prepare_uimarkdown_code_block(source: Path, destination: Path) -> None:
 
 def prepare_icon_path_converter(source: Path, destination: Path) -> None:
     content = normalize_msvc_includes(source.read_text(encoding="utf-8-sig"))
-    old = """        return _convertToSoftwareBitmap(hicon.get(),
-                                        BitmapPixelFormat::Bgra8,
-                                        BitmapAlphaMode::Premultiplied,
-                                        wicImagingFactory.get());"""
-    new = """        try
-        {
-            return _convertToSoftwareBitmap(hicon.get(),
-                                            BitmapPixelFormat::Bgra8,
-                                            BitmapAlphaMode::Premultiplied,
-                                            wicImagingFactory.get());
-        }
-        catch (const winrt::hresult_class_not_registered&)
-        {
-            // SoftwareBitmap's native WIC bridge is optional outside Windows.
-            // A missing bridge means this profile icon is unavailable, not that
-            // Terminal startup must fail.
-            return nullptr;
-        }"""
-    if content.count(old) != 1:
-        raise RuntimeError("expected SoftwareBitmap WIC conversion")
-    content = content.replace(old, new)
-    old_source = """        winrt::Windows::UI::Xaml::Media::Imaging::SoftwareBitmapSource bitmapSource{};
-        bitmapSource.SetBitmapAsync(swBitmap);
-        return bitmapSource;"""
-    new_source = """        try
-        {
-            winrt::Windows::UI::Xaml::Media::Imaging::SoftwareBitmapSource bitmapSource{};
-            bitmapSource.SetBitmapAsync(swBitmap);
-            return bitmapSource;
-        }
-        catch (const winrt::hresult_class_not_registered&)
-        {
-            return nullptr;
-        }
-        catch (const winrt::hresult_wrong_thread&)
-        {
-            // OpenXaml owns this thread's XAML state, so Windows' system XAML
-            // image source cannot be composed here. The profile icon is
-            // optional; retain the profile and omit only its bitmap.
-            return nullptr;
-        }"""
-    if content.count(old_source) != 1:
-        raise RuntimeError("expected SoftwareBitmapSource construction")
-    content = content.replace(old_source, new_source)
-    # The MUX tab strip uses OpenXAML. Keep the system XAML path intact for
-    # WUX consumers such as the command palette.
-    mux_source = """        const auto bitmapSource = _getImageIconSourceForBinary(iconPathWithoutIndex, indexOpt.value());
-
-        MUX::Controls::ImageIconSource imageIconSource{};"""
-    if content.count(mux_source) != 1 or content.count("#include <wincodec.h>") != 1:
-        raise RuntimeError("expected MUX binary icon construction")
+    # Both the tab strip and Settings navigation use OpenXAML. A system
+    # SoftwareBitmapSource cannot be read back and may require a different
+    # XAML thread. Keep the WIC bitmap on the projected image source.
+    binary_icon = "_getImageIconSourceForBinary(iconPathWithoutIndex, indexOpt.value())"
+    if content.count(binary_icon) != 2 or content.count("#include <wincodec.h>") != 1:
+        raise RuntimeError("expected MUX and WUX binary icon construction")
     content = content.replace("#include <wincodec.h>",
                               "#include <wincodec.h>\n#include <openterminal/bitmap_icon.h>")
-    content = content.replace(mux_source, """        const auto bitmapSource = ::openterminal::BinaryIcon(iconPathWithoutIndex, indexOpt.value(), 16);
-
-        MUX::Controls::ImageIconSource imageIconSource{};""")
+    content = content.replace(binary_icon, "::openterminal::BinaryIcon(iconPathWithoutIndex, indexOpt.value(), 16)")
     write_if_changed(destination, content)
 
 

@@ -394,7 +394,7 @@ def main() -> None:
               "-static", "-static-libgcc", "-static-libstdc++"]
     libraries = ["-lruntimeobject", "-lole32", "-loleaut32", "-luuid", "-lgdi32",
                  "-luser32", "-luiautomationcore", "-lcomctl32", "-lmsimg32", "-ldwrite", "-ldcomp",
-                 "-ld3d11", "-ldxgi", "-lwindowscodecs"]
+                 "-ld3d11", "-ldxgi", "-lwindowscodecs", "-lcomdlg32"]
 
     dll = root / "Microsoft.UI.Xaml.dll"
     import_library = root / "libopenxaml.dll.a"

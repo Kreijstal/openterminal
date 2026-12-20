@@ -192,10 +192,12 @@ def measure_scenario(directory, meta):
               'echo target' in second and 'echo first' in first):
             fields['receiving_shell_index'] = 1
         return {'UI-28': fields}
+    # Prior OpenXAML captures used the old, narrow Settings pane.
+    expanded = record['microsoft'] or data.get('settings_pane') == 320
     if scenario == 'keybinding':
         # Microsoft uses a flyout with Yes and outside dismissal. The
         # OpenXAML dialog also presents an explicit Cancel button.
-        binding = (388, 225, 484, 261) if record['microsoft'] else (248, 174, 520, 213)
+        binding = (388, 225, 484, 261) if record['microsoft'] else (332, 218, 590, 258) if expanded else (248, 174, 520, 213)
         question = (321, 100, 774, 219) if record['microsoft'] else (400, 263, 880, 489)
         preview = ocr(frame('proposed').crop(binding), '7')
         conflict = ocr(frame('conflict').crop(question))
@@ -219,7 +221,7 @@ def measure_scenario(directory, meta):
             return ImageStat.Stat(im.crop(box)).median[0]
 
         def labels(im):
-            if record['microsoft']:
+            if expanded:
                 return (ocr(im.crop((340, 86, 554, 130)), '7'),
                         ocr(im.crop((38, 202, 182, 244)), '7'),
                         ocr(im.crop((1015, 90, 1087, 126)), '7'))
@@ -231,8 +233,8 @@ def measure_scenario(directory, meta):
         if 'application theme' not in first[0] or 'appearance' not in first[1] or 'dark' not in first[2]:
             raise ValueError('Expected dark Appearance settings before switching theme')
         second = labels(light)
-        page = (321, 192, 333, 565) if record['microsoft'] else (1030, 250, 1240, 520)
-        card = (590, 85, 860, 126) if record['microsoft'] else (480, 40, 750, 79)
+        page = (321, 192, 333, 565) if expanded else (1030, 250, 1240, 520)
+        card = (590, 85, 860, 126) if expanded else (480, 40, 750, 79)
         variants = (median(dark, page), median(light, page))
         visible = ('application theme' in second[0] and 'appearance' in second[1] and
                    'light' in second[2] and median(dark, card) < 80 and median(light, card) > 205)
@@ -240,7 +242,7 @@ def measure_scenario(directory, meta):
                           'unresolved_theme_keys': [] if variants == (40, 249)
                           else ['SettingsPageBackground']}}
     if scenario == 'profile':
-        sidebar = (8, 448, 235, 695)
+        sidebar = (42, 448, 310, 695) if expanded else (8, 448, 235, 695)
         initial = ocr(frame('settings').crop(sidebar), '6')
         if 'add a new profile' not in initial or 'trial' in initial:
             raise ValueError('Invalid starting profile list')

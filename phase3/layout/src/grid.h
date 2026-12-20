@@ -61,6 +61,13 @@ public:
     static const std::vector<std::string>& Owners();
     const std::vector<std::string>& PropertyOwners() const override { return Owners(); }
 
+    double column_spacing() const { return GetDouble(ColumnSpacingProperty()); }
+    double row_spacing() const { return GetDouble(RowSpacingProperty()); }
+    void set_column_spacing(double value) { SetValue(ColumnSpacingProperty(), value); }
+    void set_row_spacing(double value) { SetValue(RowSpacingProperty(), value); }
+    static const DependencyProperty& ColumnSpacingProperty();
+    static const DependencyProperty& RowSpacingProperty();
+
     // Attached properties, and genuinely attached: they are registered against
     // Grid and stored on whichever element carries them, so a Border knows
     // nothing about them and a Grid can still read them off it. This is why

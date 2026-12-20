@@ -1506,6 +1506,29 @@ protected:
     }
 };
 
+class MuxcFontIconSourceActivationFactory final
+    : public Factory<MuxcFontIconSourceObject>,
+      public IMuxcFontIconSourceFactory {
+public:
+    MuxcFontIconSourceActivationFactory()
+        : Factory(L"Microsoft.UI.Xaml.Controls.FontIconSource") {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        return Factory<MuxcFontIconSourceObject>::QueryInterface(iid, object);
+    }
+    OPENXAML_COM_BOILERPLATE()
+    HRESULT STDMETHODCALLTYPE CreateInstance(
+        IInspectable*, IInspectable** inner,
+        IMuxcFontIconSource** value) override {
+        return CreateComposableObject<MuxcFontIconSourceObject>(inner, value);
+    }
+protected:
+    HRESULT QueryStatics(REFIID iid, void** object) override {
+        OPENXAML_QI_ARM(IID_IMuxcFontIconSourceFactory,
+                        IMuxcFontIconSourceFactory)
+        return E_NOINTERFACE;
+    }
+};
+
 class MuxcBitmapIconSourceActivationFactory final
     : public Factory<MuxcBitmapIconSourceObject>,
       public IMuxcBitmapIconSourceFactory {
@@ -2023,7 +2046,8 @@ private:
 };
 
 class TemplateSelectorObject final : public ComObject,
-                                     public abi::NotImpl_IDataTemplateSelector {
+                                     public abi::NotImpl_IDataTemplateSelector,
+                                     public wuxc::IDataTemplateSelector2 {
 public:
     using PrimaryInterface = wuxc::IDataTemplateSelector;
     const wchar_t* RuntimeClassName() const override {
@@ -2035,10 +2059,51 @@ public:
         OPENXAML_QI_ARM(::openxaml::iid::IInspectable, PrimaryInterface)
         OPENXAML_QI_ARM(::openxaml::iid::Windows_UI_Xaml_Controls_IDataTemplateSelector,
                         PrimaryInterface)
+        constexpr GUID selector2{0x3792bc47,0x8c4b,0x4257,{0xa5,0xae,0xcc,0x3f,0x8e,0xd7,0x86,0xeb}};
+        OPENXAML_QI_ARM(selector2, wuxc::IDataTemplateSelector2)
         *object = nullptr;
         return E_NOINTERFACE;
     }
     OPENXAML_COM_BOILERPLATE()
+
+    ~TemplateSelectorObject() override { if (owner_) owner_->Release(); }
+    void SetCompositionOwner(IInspectable* outer) {
+        IWeakReferenceSource* weak = nullptr;
+        if (outer && SUCCEEDED(outer->QueryInterface(IID_OpenXamlWeakReferenceSource,
+                                                    reinterpret_cast<void**>(&weak)))) {
+            weak->GetWeakReference(&owner_);
+            weak->Release();
+        }
+    }
+    HRESULT STDMETHODCALLTYPE SelectTemplateForItem(IInspectable* item, wux::IDataTemplate** result) override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        if (!owner_) return S_OK;
+        constexpr GUID overrides{0x6c3fb5fc,0x8e84,0x4c91,{0xac,0x15,0x04,0xa1,0xd8,0x85,0x50,0x0f}};
+        wuxc::IDataTemplateSelectorOverrides2* target = nullptr;
+        HRESULT hr = owner_->Resolve(overrides, reinterpret_cast<IInspectable**>(&target));
+        if (SUCCEEDED(hr) && target) {
+            hr = target->SelectTemplateForItemCore(item, result);
+            target->Release();
+        }
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE SelectTemplate(IInspectable* item, wux::IDependencyObject* container,
+                                             wux::IDataTemplate** result) override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        if (!owner_) return S_OK;
+        constexpr GUID overrides{0x2d162925,0x5966,0x4bfa,{0x86,0x38,0x4d,0x34,0x56,0x89,0xf6,0xcf}};
+        wuxc::IDataTemplateSelectorOverrides* target = nullptr;
+        HRESULT hr = owner_->Resolve(overrides, reinterpret_cast<IInspectable**>(&target));
+        if (SUCCEEDED(hr) && target) {
+            hr = target->SelectTemplateCore(item, container, result);
+            target->Release();
+        }
+        return hr;
+    }
+private:
+    IWeakReference* owner_ = nullptr;
 };
 
 // A timeline with no materialized child animations has zero duration.
@@ -7676,7 +7741,7 @@ public:
                                              ResultInterface** value) override {
         if (!inner_interface || !value) return E_POINTER;
         auto* instance = new Object();
-        if constexpr (std::is_base_of_v<XamlElement, Object>)
+        if constexpr (std::is_base_of_v<XamlElement, Object> || std::is_same_v<TemplateSelectorObject, Object>)
             instance->SetCompositionOwner(base_interface);
         auto* projected = static_cast<ResultInterface*>(instance);
         projected->AddRef();
@@ -7867,6 +7932,10 @@ MenuFlyoutSeparatorActivationFactory& MenuFlyoutSeparatorFactory() {
 Factory<MenuFlyoutSubItemObject>& MenuFlyoutSubItemFactory() {
     static Factory<MenuFlyoutSubItemObject> factory(
         L"Windows.UI.Xaml.Controls.MenuFlyoutSubItem");
+    return factory;
+}
+MuxcFontIconSourceActivationFactory& MuxcFontIconSourceFactory() {
+    static MuxcFontIconSourceActivationFactory factory;
     return factory;
 }
 MuxcBitmapIconSourceActivationFactory& MuxcBitmapIconSourceFactory() {
@@ -8363,6 +8432,8 @@ IActivationFactory* FactoryFor(const wchar_t* name) {
         return &TheInfoBarFactory();
     if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.InfoBadge") == 0)
         return &TheInfoBadgeFactory();
+    if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.FontIconSource") == 0)
+        return &MuxcFontIconSourceFactory();
     if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.BitmapIconSource") == 0)
         return &MuxcBitmapIconSourceFactory();
     if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.ImageIconSource") == 0)
@@ -8413,6 +8484,14 @@ IActivationFactory* FactoryFor(const wchar_t* name) {
         static ComposableFactory<FlyoutObject, wuxc::IFlyoutFactory, wuxc::IFlyout> factory(
             L"Windows.UI.Xaml.Controls.Flyout",
             ::openxaml::iid::Windows_UI_Xaml_Controls_IFlyoutFactory);
+        return &factory;
+    }
+    if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.TeachingTip") == 0) {
+        static Factory<TeachingTipObject> factory(L"Microsoft.UI.Xaml.Controls.TeachingTip");
+        return &factory;
+    }
+    if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.Expander") == 0) {
+        static Factory<ExpanderObject> factory(L"Microsoft.UI.Xaml.Controls.Expander");
         return &factory;
     }
     if (wcscmp(name, L"Microsoft.UI.Xaml.Controls.ColorPicker") == 0) {
@@ -8819,6 +8898,14 @@ HRESULT SetSingleChild(IInspectable* parent, IInspectable* child,
         if (FAILED(hr)) return hr;
         hr = setter->put_Value(child);
         setter->Release();
+        return hr;
+    }
+    if (property == "Microsoft.UI.Xaml.Controls.Expander.Header") {
+        IMuxcExpander* expander = nullptr;
+        HRESULT hr = Query(parent, IID_IMuxcExpander, &expander);
+        if (FAILED(hr)) return hr;
+        hr = expander->put_Header(child);
+        expander->Release();
         return hr;
     }
     if (property == "Windows.UI.Xaml.Controls.ItemsControl.ItemTemplate") {
@@ -9449,6 +9536,9 @@ HRESULT InstallXbfVisualStates(IInspectable* parent,
                             continue;
                         const std::string target_path =
                             target_value->constant.string_value;
+                        // An attached property is a single path component.
+                        // Leave unsupported grid definition states at their XAML defaults.
+                        if (target_path.find(".(") != std::string::npos) continue;
                         const std::size_t separator = target_path.rfind('.');
                         if (separator == std::string::npos) continue;
                         const std::string target_name =
@@ -9457,6 +9547,8 @@ HRESULT InstallXbfVisualStates(IInspectable* parent,
                             target_path.substr(separator + 1);
                         openxaml::Element* target = nullptr;
                         hr = FindNativeElement(xaml_names, target_name, &target);
+                        if (hr == E_BOUNDS && (property_name == "Width" || property_name == "Height"))
+                            continue;
                         if (FAILED(hr) || !target) return hr;
                         if (!native_names->Find(target_name))
                             native_names->Register(target_name, *target);
@@ -9552,6 +9644,36 @@ HRESULT ApplyCollection(const std::string& property, const xbf::Value& value,
         if (FAILED(hr)) return hr;
     }
     unsigned logical_index = 0;
+    // TextBlock's portable projection stores a flattened string. Preserve
+    // localized XBF runs even when a nested inline has no visual of its own.
+    if (property == "Windows.UI.Xaml.Controls.TextBlock.Inlines") {
+        std::string text;
+        const auto append = [&](const auto& self, const std::shared_ptr<xbf::Object>& node) -> void {
+            if (!node) return;
+            if (node->type == "Windows.UI.Xaml.Documents.LineBreak") {
+                text += '\n';
+            } else if (node->type == "Windows.UI.Xaml.Documents.Run") {
+                std::string value;
+                if (const auto* literal = XbfProperty(node, "Windows.UI.Xaml.Documents.Run.Text"))
+                    value = literal->constant.string_value;
+                if (const auto* uid = XbfProperty(node, "x:Uid")) {
+                    if (const auto* localized = ConfiguredResourceCatalog().FindAny(
+                            uid->constant.string_value + ".Text")) value = *localized;
+                }
+                text += value;
+            } else if (node->type == "Windows.UI.Xaml.Documents.Hyperlink") {
+                if (const auto* runs = XbfCollection(node, "Windows.UI.Xaml.Documents.Span.Inlines")) {
+                    if (!text.empty() && text.back() != ' ') text += ' ';
+                    for (const auto& run : *runs) self(self, run.object);
+                }
+            }
+        };
+        for (const auto& item : value.object->items) append(append, item.object);
+        if (!text.empty()) {
+            if (auto* block = dynamic_cast<openxaml::TextBlock*>(ProjectedPart(parent)))
+                block->set_text(std::move(text));
+        }
+    }
     for (const auto& item : value.object->items) {
         if (item.kind != xbf::Value::Kind::Object || !item.object) continue;
         if (property == "Windows.UI.Xaml.Controls.TextBlock.Inlines" &&
@@ -9805,6 +9927,64 @@ HRESULT ApplyConstantProperty(const std::string& property, const xbf::Constant& 
             owner = Utf8FromHString(runtime_name);
             WindowsDeleteString(runtime_name);
         }
+        if (owner == "Microsoft.UI.Xaml.Controls.TeachingTip") {
+            IMuxcTeachingTip* tip = nullptr;
+            if (SUCCEEDED(Query(object, IID_IMuxcTeachingTip, &tip))) {
+                for (auto key : {"Title", "Subtitle"}) {
+                    HSTRING label = nullptr;
+                    if (const auto* text = resource(key); text && SUCCEEDED(HStringFromUtf8(*text, &label))) {
+                        if (std::string(key) == "Title") tip->put_Title(label);
+                        else tip->put_Subtitle(label);
+                        WindowsDeleteString(label);
+                    }
+                }
+                tip->Release();
+            }
+        }
+        if (owner == "Windows.UI.Xaml.Controls.AutoSuggestBox") {
+            if (const auto* hint = resource("PlaceholderText")) {
+                if (auto* box = dynamic_cast<openxaml::TextBox*>(ProjectedPart(object)))
+                    box->set_placeholder_text(*hint);
+            }
+        }
+        if (uid == "Actions_Disclaimer" || uid == "Extensions_DisclaimerHyperlink") {
+            if (auto* button = ProjectedPart(object)) {
+                for (auto* label : button->Children()) label->set_foreground_brush(AccentFill());
+                if (auto* link = dynamic_cast<openxaml::Button*>(button)) {
+                    link->set_padding({12, 0, 12, 0});
+                    link->set_min_height(32);
+                    link->set_vertical_content_alignment(openxaml::VerticalAlignment::Center);
+                }
+            }
+        }
+        if (uid.rfind("NewTabMenu_Add", 0) == 0 && EndsWith(uid, "Button")) {
+            if (auto* button = dynamic_cast<openxaml::Button*>(ProjectedPart(object))) {
+                button->set_min_width(38);
+                button->set_min_height(32);
+                button->set_horizontal_content_alignment(openxaml::HorizontalAlignment::Center);
+                button->set_vertical_content_alignment(openxaml::VerticalAlignment::Center);
+                button->set_background_brush(openxaml::BrushValue::Themed(
+                    {255, 64, 64, 64}, {255, 255, 255, 255}));
+                button->set_chrome(4);
+            }
+        }
+        if (uid == "Settings_SaveSettingsButton" || uid == "Settings_ResetSettingsButton") {
+            if (auto* button = dynamic_cast<openxaml::Button*>(ProjectedPart(object))) {
+                const bool save = uid == "Settings_SaveSettingsButton";
+                button->set_chrome(4);
+                button->set_background_brush(save ? AccentFill() :
+                    openxaml::BrushValue::Themed({255, 53, 53, 53}, {255, 255, 255, 255}));
+                button->set_padding({12, 0, 12, 0});
+                button->set_min_height(32);
+                button->set_vertical_content_alignment(openxaml::VerticalAlignment::Center);
+                button->set_horizontal_content_alignment(openxaml::HorizontalAlignment::Center);
+                if (save) {
+                    for (auto* child : button->Children())
+                        child->set_foreground_brush(openxaml::BrushValue::Themed(
+                            {255, 0, 0, 0}, {255, 255, 255, 255}));
+                }
+            }
+        }
         if (owner == "Windows.UI.Xaml.Controls.TextBox") {
             if (const auto* hint = resource("PlaceholderText")) {
                 wuxc::ITextBox* box = nullptr;
@@ -9929,6 +10109,17 @@ HRESULT ApplyConstantProperty(const std::string& property, const xbf::Constant& 
     }
 
     if (property == "Windows.UI.Xaml.DependencyObject.Name") {
+        if (value.string_value == "AddNewButton" || value.string_value == "DuplicateButton") {
+            if (auto* button = dynamic_cast<openxaml::Button*>(ProjectedPart(object))) {
+                button->set_chrome(4);
+                button->set_background_brush(openxaml::BrushValue::Themed(
+                    {255, 53, 53, 53}, {255, 255, 255, 255}));
+                button->set_horizontal_alignment(openxaml::HorizontalAlignment::Left);
+                button->set_vertical_content_alignment(openxaml::VerticalAlignment::Center);
+                button->set_min_height(32);
+                button->set_padding({10, 0, 10, 0});
+            }
+        }
         wux::IFrameworkElement* framework = nullptr;
         HRESULT hr = Query(
             object, ::openxaml::iid::Windows_UI_Xaml_IFrameworkElement,
@@ -9973,6 +10164,22 @@ HRESULT ApplyConstantProperty(const std::string& property, const xbf::Constant& 
         return hr;
     }
 
+    if (property == "Microsoft.Terminal.Settings.Editor.SettingContainer.StartExpanded") {
+        IOpenXamlLocalizedContentTemplate* fallback = nullptr;
+        if (SUCCEEDED(Query(object, IID_IOpenXamlLocalizedContentTemplate, &fallback))) {
+            fallback->SetInitialExpansion(ConstantInteger(value) != 0);
+            fallback->Release();
+        }
+        return S_OK;
+    }
+    if (property == "Microsoft.UI.Xaml.Controls.Expander.IsExpanded") {
+        IMuxcExpander* expander = nullptr;
+        HRESULT hr = Query(object, IID_IMuxcExpander, &expander);
+        if (FAILED(hr)) return hr;
+        hr = expander->put_IsExpanded(ConstantInteger(value) != 0);
+        expander->Release();
+        return hr;
+    }
     if (property.rfind("Microsoft.UI.Xaml.Controls.NavigationView.", 0) == 0) {
         IMuxcNavigationView* navigation = nullptr;
         HRESULT hr = object->QueryInterface(
@@ -10083,6 +10290,38 @@ HRESULT ApplyConstantProperty(const std::string& property, const xbf::Constant& 
         return hr;
     }
 
+    if (property == "Windows.UI.Xaml.Controls.Grid.ColumnSpacing" ||
+        property == "Windows.UI.Xaml.Controls.Grid.RowSpacing") {
+        if (auto* grid = dynamic_cast<openxaml::Grid*>(ProjectedPart(object))) {
+            if (EndsWith(property, ".ColumnSpacing")) grid->set_column_spacing(ConstantNumber(value));
+            else grid->set_row_spacing(ConstantNumber(value));
+        }
+        return S_OK;
+    }
+    if (property.rfind("Microsoft.UI.Xaml.Controls.NumberBox.", 0) == 0) {
+        IMuxcNumberBox* box = nullptr;
+        HRESULT hr = object->QueryInterface(IID_IMuxcNumberBox, reinterpret_cast<void**>(&box));
+        if (FAILED(hr)) return hr;
+        if (EndsWith(property, ".Minimum")) hr = box->put_Minimum(ConstantNumber(value));
+        else if (EndsWith(property, ".Maximum")) hr = box->put_Maximum(ConstantNumber(value));
+        else if (EndsWith(property, ".SmallChange")) hr = box->put_SmallChange(ConstantNumber(value));
+        else if (EndsWith(property, ".LargeChange")) hr = box->put_LargeChange(ConstantNumber(value));
+        else if (EndsWith(property, ".SpinButtonPlacementMode"))
+            hr = box->put_SpinButtonPlacementMode(ConstantInteger(value));
+        box->Release();
+        return hr;
+    }
+    if (property == "Windows.UI.Xaml.Controls.Grid.Padding") {
+        const auto inset = ConstantThickness(value);
+        if (auto* panel = dynamic_cast<openxaml::Grid*>(ProjectedPart(object)))
+            panel->set_padding({inset.Left, inset.Top, inset.Right, inset.Bottom});
+        return S_OK;
+    }
+    if (property == "Windows.UI.Xaml.Controls.StackPanel.Spacing") {
+        if (auto* panel = dynamic_cast<openxaml::StackPanel*>(ProjectedPart(object)))
+            panel->set_spacing(ConstantNumber(value));
+        return S_OK;
+    }
     if (property == "Windows.UI.Xaml.Controls.Grid.Column" ||
         property == "Windows.UI.Xaml.Controls.Grid.Row" ||
         property == "Windows.UI.Xaml.Controls.Grid.ColumnSpan" ||
@@ -10116,6 +10355,13 @@ HRESULT ApplyConstantProperty(const std::string& property, const xbf::Constant& 
         if (SUCCEEDED(hr)) hr = definition->put_Height(ConstantGridLength(value));
         if (definition) definition->Release();
         return hr;
+    }
+    if (property == "Windows.UI.Xaml.Controls.Control.Padding") {
+        if (auto* frame = dynamic_cast<openxaml::Frame*>(ProjectedPart(object))) {
+            const auto pad = ConstantThickness(value);
+            frame->set_padding({pad.Left, pad.Top, pad.Right, pad.Bottom});
+        }
+        return S_OK;
     }
     if (property == "Windows.UI.Xaml.Controls.StackPanel.Orientation") {
         wuxc::IStackPanel* panel = nullptr;
@@ -10223,6 +10469,92 @@ HRESULT ApplyXbfProperty(const std::string& property, const xbf::Value& value,
                          IInspectable* object, wuxmk::IComponentConnector* connector,
                          wuxmk::IComponentConnector* binding_connector,
                          IOpenXamlNameScope* name_scope) {
+    if (value.kind == xbf::Value::Kind::Resource) {
+        if (property == "Windows.UI.Xaml.FrameworkElement.MinWidth" && value.text == "StandardBoxMinWidth") {
+            if (auto* element = ProjectedPart(object)) element->set_min_width(248);
+        } else if (property == "Windows.UI.Xaml.Controls.FontIcon.FontSize" && value.text == "StandardIconSize") {
+            if (auto* icon = dynamic_cast<openxaml::FontIcon*>(ProjectedPart(object))) icon->set_font_size(14);
+        } else if (property == "Windows.UI.Xaml.Controls.ContentControl.ContentTemplate" &&
+                   (value.text == "ColorTableTextBlockTemplate" || value.text == "ColorTableEntryTemplate")) {
+            wuxc::IContentControl* control = nullptr;
+            if (SUCCEEDED(Query(object, ::openxaml::iid::Windows_UI_Xaml_Controls_IContentControl, &control))) {
+                if (auto* content = dynamic_cast<ContentControlObject*>(control))
+                    content->color_template = value.text == "ColorTableTextBlockTemplate"
+                        ? ContentControlObject::ColorTemplate::Label : ContentControlObject::ColorTemplate::Swatch;
+                control->Release();
+            }
+        }
+    }
+    // These local resource references point into deferred XBF style streams.
+    // Supply their presenter defaults without replacing the editor or bindings.
+    if (property == "Windows.UI.Xaml.FrameworkElement.Style" &&
+        value.kind == xbf::Value::Kind::Resource) {
+        const auto& key = value.text;
+        if (key.rfind("ExpanderSettingContainerStyle", 0) == 0) {
+            wuxc::IContentControl* content = nullptr;
+            if (SUCCEEDED(Query(object, ::openxaml::iid::Windows_UI_Xaml_Controls_IContentControl, &content))) {
+                IOpenXamlLocalizedContentTemplate* fallback = nullptr;
+                if (SUCCEEDED(content->QueryInterface(IID_IOpenXamlLocalizedContentTemplate,
+                                                     reinterpret_cast<void**>(&fallback)))) {
+                    fallback->SetExpander(openxaml::FindPropertyOnOwner(
+                        "Microsoft.Terminal.Settings.Editor.SettingContainer", "CurrentValue"));
+                    fallback->Release();
+                }
+                content->Release();
+            }
+        } else if (key == "NumberBoxSettingStyle" || key == "LaunchSizeNumberBoxStyle" ||
+                   key == "LaunchPositionNumberBoxStyle") {
+            IMuxcNumberBox* box = nullptr;
+            if (SUCCEEDED(object->QueryInterface(IID_IMuxcNumberBox, reinterpret_cast<void**>(&box)))) {
+                box->put_SpinButtonPlacementMode(1); // Compact
+                box->Release();
+                if (auto* element = ProjectedPart(object))
+                    element->SetStyleValue(openxaml::Element::HorizontalAlignmentProperty(),
+                                           static_cast<int>(openxaml::HorizontalAlignment::Left));
+            }
+        } else if (key == "DisclaimerStyle") {
+            if (auto* element = ProjectedPart(object)) {
+                element->SetStyleValue(openxaml::Element::HorizontalAlignmentProperty(),
+                                       static_cast<int>(openxaml::HorizontalAlignment::Left));
+                element->SetStyleValue(openxaml::Element::MarginProperty(), openxaml::Thickness{0, 0, 0, 4});
+                element->set_foreground_brush(openxaml::BrushValue::Themed(
+                    {255, 214, 214, 214}, {255, 90, 90, 90}));
+            }
+        } else if (key == "TextBlockSubHeaderStyle") {
+            if (auto* element = ProjectedPart(object)) {
+                element->SetStyleValue(openxaml::Element::HorizontalAlignmentProperty(),
+                                       static_cast<int>(openxaml::HorizontalAlignment::Left));
+                if (auto* label = dynamic_cast<openxaml::TextBlock*>(element))
+                    label->set_font_family("Segoe UI Semibold, Segoe UI");
+            }
+        } else if (key == "BrowseButtonStyle" || key == "DeleteButtonStyle") {
+            if (auto* button = dynamic_cast<openxaml::Button*>(ProjectedPart(object))) {
+                button->SetStyleValue(openxaml::Element::MinHeightProperty(), 32.);
+                button->SetStyleValue(openxaml::Control::PaddingProperty(), openxaml::Thickness{12, 0, 12, 0});
+                button->set_vertical_content_alignment(openxaml::VerticalAlignment::Center);
+                button->set_background_brush(openxaml::BrushValue::Themed({255, 53, 53, 53}, {255, 254, 254, 254}));
+                button->set_chrome(4, openxaml::BrushValue::Themed({255, 58, 58, 58}, {255, 228, 228, 228}));
+            }
+        } else if (key == "ComboBoxSettingStyle" || key == "TextBoxSettingStyle") {
+            if (auto* element = ProjectedPart(object))
+                element->SetStyleValue(openxaml::Element::MinWidthProperty(), 248.);
+        } else if (key == "ToggleSwitchInExpanderStyle" || key == "IconButtonTextBlockStyle") {
+            if (auto* element = ProjectedPart(object))
+                element->SetStyleValue(openxaml::Element::MarginProperty(),
+                    key == "ToggleSwitchInExpanderStyle" ? openxaml::Thickness{0, 0, 10, 0}
+                                                          : openxaml::Thickness{8, 0, 0, 0});
+        } else if (key == "SettingsStackStyle") {
+            if (auto* element = ProjectedPart(object))
+                element->SetStyleValue(openxaml::Element::MaxWidthProperty(), 1000.);
+        } else if (key == "NewInfoBadge") {
+            IMuxcInfoBadge* badge = nullptr;
+            if (SUCCEEDED(object->QueryInterface(IID_IMuxcInfoBadge, reinterpret_cast<void**>(&badge)))) {
+                static_cast<InfoBadgeObject*>(badge)->UseNewBadge();
+                badge->Release();
+            }
+        }
+        return S_OK;
+    }
     if (value.kind == xbf::Value::Kind::Constant)
         return ApplyConstantProperty(property, value.constant, object);
     if (value.kind != xbf::Value::Kind::Object || !value.object) return S_OK;
@@ -10466,6 +10798,11 @@ namespace openxaml::winrt {
 HRESULT MaterializeXbf(const std::shared_ptr<xbf::Object>& graph,
                        IInspectable* component) {
     return MaterializeXbfImpl(graph, component);
+}
+
+std::string LocalizedLabel(const char* key, const std::string& fallback) {
+    const auto* value = ConfiguredResourceCatalog().FindAny(key);
+    return value ? *value : fallback;
 }
 
 std::wstring LocalizedXamlString(const char* key) {

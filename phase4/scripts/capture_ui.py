@@ -176,7 +176,7 @@ def launch(exe, out, microsoft, extra, scenario=None, tab_layout=None):
     def snap(name):
         time.sleep(.65)
         guard()
-        ImageGrab.grab().crop((0, 0, 1280, 710)).save(out / (name + '.png'))
+        ImageGrab.grab().crop((0, 0, 1280, 752 if scenario == 'settings' else 710)).save(out / (name + '.png'))
         captured.append(name)
 
     try:
@@ -298,7 +298,40 @@ def launch(exe, out, microsoft, extra, scenario=None, tab_layout=None):
             type_keys('lpha')
             snap('scratchpadText')
             return
+        if scenario == 'settings':
+            chord(ctrl, 188)
+            time.sleep(3)
+            snap('startup')
+            click(1207, 463)  # Expand and collapse Launch size
+            snap('launch')
+            click(442, 527)  # Columns
+            chord(0x26)  # Up
+            snap('increment')
+            chord(0x28)  # Down
+            click(1207, 463)
+            snap('restored')
+            for name, row in [('interaction', 1), ('appearance', 2), ('actions', 6),
+                              ('profile', 11), ('defaults', 10), ('rendering', 4),
+                              ('compatibility', 5), ('newtabmenu', 7), ('extensions', 8),
+                              ('color', 3)]:
+                click(74, 143 + 40 * row)
+                snap(name)
+            click(424, 242)  # Built-in Campbell scheme
+            snap('edit')
+            click(370, 54)  # Return via the parent breadcrumb
+            snap('back')
+            click(74, 143)
+            click(86, 95)
+            type_keys('theme')
+            # The search refresh and popup layout run asynchronously.
+            time.sleep(5)
+            snap('found')
+            click(83, 133)
+            time.sleep(1)
+            snap('chosen')
+            return
         if scenario in ('profile', 'theme', 'keybinding'):
+            measurements['settings_pane'] = 320
             # This path must never save to an existing user profile.
             settings = exe.parent / 'settings/settings.json'
             if not exe.with_name('.portable').is_file() or not settings.is_file():
@@ -309,7 +342,7 @@ def launch(exe, out, microsoft, extra, scenario=None, tab_layout=None):
                         json.loads(settings.read_text(encoding='utf-8-sig'))['profiles']['list']}
 
             def scroll_profiles():
-                # The wider Microsoft sidebar scrolls below Azure Cloud Shell.
+                # The expanded navigation pane scrolls below Azure Cloud Shell.
                 guard()
                 u.SetCursorPos(145, 555)
                 time.sleep(.2)
@@ -322,7 +355,7 @@ def launch(exe, out, microsoft, extra, scenario=None, tab_layout=None):
                 raise RuntimeError('Unexpected profiles, check navigation coordinates')
             chord(ctrl, 188)
             time.sleep(4)
-            if microsoft and scenario == 'profile':
+            if scenario == 'profile':
                 scroll_profiles()
             snap('settings')
             if scenario == 'keybinding':
@@ -331,17 +364,17 @@ def launch(exe, out, microsoft, extra, scenario=None, tab_layout=None):
                     click(377, 128)  # Add new
                     click(387, 243)  # Add keybinding
                 else:
-                    click(50, 292)
-                    click(288, 74)
-                    click(295, 191)
-                    click(310, 190)
+                    click(77, 383)
+                    click(377, 118)
+                    click(383, 235)
+                    click(396, 235)
                 chord(ctrl, shift, 84)
                 snap('proposed')
-                click(*((548, 242) if microsoft else (643, 188)))
+                click(*((548, 242) if microsoft else (732, 238)))
                 snap('conflict')
                 chord(27)
                 snap('dismissed')
-                click(*((507, 242) if microsoft else (550, 195)))
+                click(*((507, 242) if microsoft else (644, 238)))
                 click(1110, 724)  # Save
                 time.sleep(2)
                 chord(ctrl, shift, 87)
@@ -354,15 +387,15 @@ def launch(exe, out, microsoft, extra, scenario=None, tab_layout=None):
                 snap('firstAgain')
                 return
             if scenario == 'theme':
-                appearance = (77, 224) if microsoft else (50, 142)
+                appearance = (77, 224)
                 click(*appearance)
                 snap('dark')
                 if microsoft:
                     click(1229, 106)
                     click(1046, 256)
                 else:
-                    click(875, 56)
-                    click(932, 158)
+                    click(1070, 107)
+                    click(1127, 209)
                 click(1110, 724)  # Save, wait for the settings reload
                 time.sleep(2)
                 click(*appearance)
@@ -370,20 +403,12 @@ def launch(exe, out, microsoft, extra, scenario=None, tab_layout=None):
                 saved = json.loads(settings.read_text(encoding='utf-8-sig'))
                 measurements['saved_theme'] = saved.get('theme')
                 return
-            if microsoft:
-                click(72, 677)  # Add a new profile
-                click(420, 87)  # New empty profile
-            else:
-                click(91, 596)
-                click(303, 45)
+            click(72, 677)  # Add a new profile
+            click(420, 87)  # New empty profile
             time.sleep(2)
             snap('created')
-            if microsoft:
-                click(1128, 115)  # Expand Name
-                click(415, 173)
-            else:
-                click(55, 596)  # Fourth profile
-                click(1040, 68)
+            click(1128, 115)  # Expand Name
+            click(415, 173)
             chord(ctrl, 65)
             chord(shift, 84)
             type_keys('rial')
@@ -399,8 +424,7 @@ def launch(exe, out, microsoft, extra, scenario=None, tab_layout=None):
             time.sleep(1)
             chord(ctrl, 188)
             time.sleep(2)
-            if microsoft:
-                scroll_profiles()
+            scroll_profiles()
             snap('reopened')
             saved = profiles()
             measurements['count_delta'] = len(saved) - len(before)
@@ -617,13 +641,13 @@ if __name__ == '__main__':
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--tab-layout', choices=['equal', 'titleLength', 'compact'],
                        help='measure Win32 and UI Automation geometry for one to three tabs')
-    modes.add_argument('--scenario', choices=['tab-targets', 'middle-close', 'middle-away', 'close-all', 'dpi', 'profile', 'theme', 'keybinding', 'scratchpad', 'accessibility', 'windows', 'tabs', 'drag', 'clipboard', 'palette', 'palette-click'])
+    modes.add_argument('--scenario', choices=['tab-targets', 'middle-close', 'middle-away', 'close-all', 'dpi', 'settings', 'profile', 'theme', 'keybinding', 'scratchpad', 'accessibility', 'windows', 'tabs', 'drag', 'clipboard', 'palette', 'palette-click'])
     modes.add_argument('--extra', action='store_true', help='capture search, palette, tabs and settings separately')
     args = parser.parse_args()
     args.out.mkdir(parents=True)
     if args.tab_layout:
         portable_capture(args.exe.resolve(), args.out.resolve(), 'tab-layout', args.microsoft, args.tab_layout)
-    elif args.scenario in ('profile', 'theme', 'keybinding', 'scratchpad'):
+    elif args.scenario in ('settings', 'profile', 'theme', 'keybinding', 'scratchpad'):
         portable_capture(args.exe.resolve(), args.out.resolve(), args.scenario, args.microsoft)
     else:
         launch(args.exe.resolve(), args.out.resolve(), args.microsoft, args.extra, args.scenario)

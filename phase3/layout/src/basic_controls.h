@@ -38,6 +38,8 @@ private:
 class ComboBox : public ContentControl {
 public:
     ComboBox();
+    Element* chevron = nullptr;
+    Element* icon = nullptr;
     std::string TypeName() const override { return "Windows.UI.Xaml.Controls.ComboBox"; }
 protected:
     Size MeasureOverride(Size available) override;
@@ -48,13 +50,14 @@ class ToggleSwitch : public ContentControl {
 public:
     ToggleSwitch();
     std::string TypeName() const override { return "Windows.UI.Xaml.Controls.ToggleSwitch"; }
-    void set_thumb(Element* value) { thumb_ = value; }
+    Element* label = nullptr;
+    Element* track = nullptr;
+    Element* thumb = nullptr;
     void set_is_on(bool value) { is_on_ = value; InvalidateRender(true); }
 protected:
     Size MeasureOverride(Size available) override;
     Size ArrangeOverride(Size final_size) override;
 private:
-    Element* thumb_ = nullptr;
     bool is_on_ = false;
 };
 
